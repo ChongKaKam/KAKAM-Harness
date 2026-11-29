@@ -310,16 +310,28 @@ ctx.effect(() => {
 
 `openai-gateway` 是独立的管理员插件，依赖 `db / http / kernel`。网页管理使用管理员登录 Cookie，SDK 使用 `Authorization: Bearer <Drift 设备密钥>`。管理员的 OpenAI Key 使用平台 SecretVault 和 APP_SECRET 加密后保存在 SQLite。转发的目的地固定为 `https://api.openai.com/v1`。[用户接入与 Codex 安装脚本](../README.md#在开发机上通过本站调用-openai)
 
-| 方法和路径                                  | 行为                                                                            |
-| ------------------------------------------- | ------------------------------------------------------------------------------- |
-| `GET /api/admin/openai-gateway`             | 返回 `{configured, keys}`，包含本人设备的 ID、名称、显示前缀和签发时间          |
-| `PUT /api/admin/openai-gateway/config`      | 传 `{apiKey}`，保存或轮换当前管理员的 OpenAI 凭据，响应 `{ok:true}`             |
-| `GET /api/admin/openai-gateway/dashboard`   | 管理员本人转发调用的汇总与每日指标，`days` 可选 7、30、90，默认 7               |
-| `POST /api/admin/openai-gateway/keys`       | 已配置时传 `{name}`，以 HTTP 201 一次性返回 `{key}`，设备密钥只存摘要和显示前缀 |
-| `DELETE /api/admin/openai-gateway/keys/:id` | 按当前管理员与密钥 ID 撤销，后续请求立即失效                                    |
-| `GET /api/openai/v1/models`                 | 使用该设备对应的上游凭据请求 OpenAI 官方模型列表                                |
-| `POST /api/openai/v1/responses`             | 接收原生 Responses 请求，支持 JSON、SSE 和显式重放工具调用及结果                |
-| `POST /api/openai/v1/chat/completions`      | 接收原生 Chat Completions 请求，支持 JSON 和 SSE，流式请求向上游索取实际用量    |
+| 方法和路径                                  | 行为                                                                                            |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `GET /api/admin/openai-gateway`             | 返回 `{configured, keys}`，包含本人设备的 ID、名称、显示前缀和签发时间                          |
+| `PUT /api/admin/openai-gateway/config`      | 传 `{apiKey}`，保存或轮换当前管理员的默认上游凭据，响应 `{ok:true}`                             |
+| `GET /api/admin/openai-gateway/dashboard`   | 管理员本人转发调用的汇总与每日指标，`days` 可选 1、7、30、90，或提供 UTC 日期 `from` 和 `until` |
+| `POST /api/admin/openai-gateway/keys`       | 已配置时传 `{name}`，以 HTTP 201 一次性返回 `{key}`，设备密钥只存摘要和显示前缀                 |
+| `DELETE /api/admin/openai-gateway/keys/:id` | 按当前管理员与密钥 ID 撤销，后续请求立即失效                                                    |
+| `GET /api/openai/v1/models`                 | 合并该设备获准且可用的上游模型目录，应用模型筛选                                                |
+| `POST /api/openai/v1/responses`             | 接收原生 Responses 请求，支持 JSON、SSE 和显式重放工具调用及结果                                |
+| `POST /api/openai/v1/chat/completions`      | 接收原生 Chat Completions 请求，支持 JSON 和 SSE，流式请求向上游索取实际用量                    |
+
+管理员池接口共用 `/api/admin/openai-gateway` 前缀。每个操作限当前管理员，网页只获取脱敏凭据。
+
+| 子路径                                                    | 行为                                                                           |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `GET /pool`                                               | 上游配置、设备绑定、各组织的余额和最近手工确认记录                             |
+| `POST /upstreams`、`PATCH /upstreams/:id`                 | 添加、轮换、停用及调整模型、路由组、权重和月预算                               |
+| `POST /upstreams/:id/test`、`POST /upstreams/:id/recover` | 只测试官方模型列表；管理员确认后恢复可调度状态                                 |
+| `PATCH /keys/:id/route`                                   | 更改设备的路由组或固定上游；签发设备时也可传 `routeGroup` 和 `fixedUpstreamId` |
+| `PUT /balances`                                           | 记录组织余额和确认时间，最新快照作为本地余额起点                               |
+| `GET /prices`、`PUT /prices`                              | 查看当前有效费率，按模型、层级、输入长度门槛保存本地价格版本                   |
+| `GET /reviews`、`POST /reviews/:id`                       | 分页读取待核对的终态尝试，确认金额并释放其剩余预留                             |
 
 正式站的公开静态脚本 `/install.sh` 为当前用户的 Codex CLI 配置转发。脚本在终端读取设备密钥，也可沿用已有 `codex-drift` 的正式站连接，成功请求模型列表后才写入配置。设置页和设备密钥签发弹窗提供同一条命令。自建站点继续按本站地址生成独立启动器。
 
@@ -327,7 +339,7 @@ ctx.effect(() => {
 
 每次请求重新校验设备密钥、签发人当前管理员身份和启用状态。模型 ID、工具能力、图像输入和模型额度由上游项目校验。本站聊天、模型管理的来源、授权与窗口设置仅用于站内功能。
 
-升级会保留旧设备的标识、密钥摘要和签发记录。原绑定同一个有效官方来源的管理员可直接沿用该来源的密文；有多个旧来源时，每把可用旧设备密钥先沿用其原来源的独立凭据。管理员保存新的 OpenAI Key 后，本人的设备统一使用新凭据。
+升级保留旧设备标识、密钥摘要和签发记录，将原单 Key 配置迁移为默认上游，对单独配置过的历史设备保留固定绑定。设备可按会话复用上游；新会话按预算与权重分配。余额不足时优先改选，明确的上游配额拒绝允许在兼容且获准的候选中切换一次。处理范围和价格口径见[密钥池与本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md)。
 
 网关强制 `store: false`，历史由客户端维护。Responses 续接时显式发送前轮的消息、工具调用和工具结果；带 ID 的推理项需要随附加密内容。存储响应引用（如 `previous_response_id`）、后台任务、项目文件 ID、远端容器和文件检索工具不在支持范围内。文件读取等本地工具由调用客户端执行。网关只记录请求用量、状态及归属，不创建站内对话或保存提示词、回答正文。
 
@@ -344,7 +356,7 @@ ctx.effect(() => {
 | 平均返回时间 | 有耗时记录的成功请求，从网关发起上游请求至完整 JSON 或流式终止事件的平均毫秒数。                                                              |
 | Token 消耗   | 分别合计实际上报的输入、输出和总 Token。缓存输入已包含在输入中，每个字段完全没有上报时保留空值。                                              |
 
-网关用量与 `openai_gateway_metrics` 在同一个 SQLite 事务写入。升级时通过旧版的模型名前缀关联已有网关记录，保留其状态和用量，缓存与耗时留空。看板响应包含样本数；没有样本或分母为零时，对应比率与均值返回 `null`。
+网关用量与 `openai_gateway_metrics` 在同一个 SQLite 事务写入。升级时通过旧版的模型名前缀关联已有网关记录，保留其状态和用量，缓存与耗时留空。看板响应包含样本数；没有样本或分母为零时，对应比率与均值返回 `null`。响应的 `pool` 同时提供每把上游的尝试、命中请求率、费用覆盖、当前余量以及设备请求最终成功、切换原因和历史未归属数量。
 
 ## 添加模型 Adapter
 

@@ -5,6 +5,8 @@ import { copyText } from '../../client/clipboard';
 import { ErrorNote, Modal, PageHeader, Spinner, useLoad } from '../../client/components';
 import { useWorkspace } from '../../client/context';
 import { createCodexInstaller } from './codex-installer';
+import { DeviceRouteDialog, PoolSettings } from './pool-settings';
+import type { GatewayPool, PoolDevice } from './pool-types';
 import './gateway.css';
 
 type GatewayKey = { id: string; name: string; prefix: string; createdAt: number };
@@ -151,7 +153,16 @@ function IssuedKeyDialog({ deviceKey, close }: { deviceKey: string; close: () =>
 
 function GatewaySettingsContent() {
   const { data, error, reload } = useLoad(() => api<GatewaySettings>(adminPath));
+  const pool = useLoad(() => api<GatewayPool>(`${adminPath}/pool`));
+  const [routing, setRouting] = useState<PoolDevice>();
   const [name, setName] = useState('');
+  const availableGroups = [
+    ...new Set(
+      pool.data?.upstreams
+        .filter((row) => row.enabled && !row.legacyOnly)
+        .map((row) => row.routeGroup),
+    ),
+  ];
   const [issuedKey, setIssuedKey] = useState('');
   const [revoking, setRevoking] = useState<GatewayKey>();
   const [busy, setBusy] = useState<'save' | 'issue' | 'revoke' | null>(null);
@@ -177,6 +188,7 @@ function GatewaySettingsContent() {
       form.reset();
       setFeedback(data?.configured ? '已更换 OpenAI 密钥。' : '已保存 OpenAI 密钥。');
       reload();
+      pool.reload();
     } catch (error) {
       setFailure((error as Error).message);
     } finally {
@@ -187,14 +199,19 @@ function GatewaySettingsContent() {
   async function issue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !name.trim() || !data?.configured) return;
+    const routeGroup = new FormData(event.currentTarget).get('routeGroup');
     setBusy('issue');
     setFailure('');
     setFeedback('');
     try {
-      const result = await post<{ key: string }>(`${adminPath}/keys`, { name: name.trim() });
+      const result = await post<{ key: string }>(`${adminPath}/keys`, {
+        name: name.trim(),
+        ...(routeGroup && { routeGroup: String(routeGroup) }),
+      });
       setIssuedKey(result.key);
       setName('');
       reload();
+      pool.reload();
     } catch (error) {
       setFailure((error as Error).message);
     } finally {
@@ -212,6 +229,7 @@ function GatewaySettingsContent() {
       setFeedback(`已撤销「${revoking.name}」`);
       setRevoking(undefined);
       reload();
+      pool.reload();
     } catch (error) {
       setFailure((error as Error).message);
     } finally {
@@ -251,38 +269,42 @@ function GatewaySettingsContent() {
       {!data && !error && <Spinner />}
       {data && (
         <>
-          <section className="panel openai-gateway-panel">
-            <h2>OpenAI 转发配置</h2>
-            <p className="small muted">
-              {data.configured
-                ? '已配置。更换后，你已签发的设备密钥都会通过新的 OpenAI 密钥转发请求。'
-                : '尚未配置。请保存此账户用于转发的 OpenAI API 密钥。'}
-              {!data.configured &&
-                data.keys.length > 0 &&
-                '保存后，已有设备的后续请求也会使用这把密钥。'}
-            </p>
-            <form className="openai-gateway-form" onSubmit={saveConfig}>
-              <label>
-                {data.configured ? '新的 OpenAI API 密钥' : 'OpenAI API 密钥'}
-                <input
-                  type="password"
-                  name="apiKey"
-                  autoComplete="new-password"
-                  maxLength={4096}
-                  spellCheck={false}
-                  required
-                  disabled={!!busy}
-                />
-              </label>
-              <button className="button primary" disabled={!!busy}>
-                {busy === 'save'
-                  ? '保存中…'
-                  : data.configured
-                    ? '更换 OpenAI 密钥'
-                    : '保存 OpenAI 密钥'}
+          {pool.data && (
+            <PoolSettings pool={pool.data} reload={pool.reload} updated={reload}>
+              <p className="small muted">
+                保存第一把密钥即可开始转发。如需同时设置预算和分组，可选择「添加上游密钥」。
+              </p>
+              <form className="openai-gateway-form" onSubmit={saveConfig}>
+                <label>
+                  {data.configured ? '新的 OpenAI API 密钥' : 'OpenAI API 密钥'}
+                  <input
+                    type="password"
+                    name="apiKey"
+                    autoComplete="new-password"
+                    maxLength={4096}
+                    spellCheck={false}
+                    required
+                    disabled={!!busy}
+                  />
+                </label>
+                <button className="button primary" disabled={!!busy}>
+                  {busy === 'save'
+                    ? '保存中…'
+                    : data.configured
+                      ? '更换 OpenAI 密钥'
+                      : '保存 OpenAI 密钥'}
+                </button>
+              </form>
+            </PoolSettings>
+          )}
+          {pool.error && (
+            <>
+              <ErrorNote text={pool.error} />
+              <button className="button" onClick={pool.reload}>
+                重新加载密钥池
               </button>
-            </form>
-          </section>
+            </>
+          )}
           <section className="panel openai-gateway-panel">
             <h2>开发机接入</h2>
             <label>
@@ -307,6 +329,22 @@ function GatewaySettingsContent() {
                     disabled={!!busy}
                   />
                 </label>
+                {availableGroups.length > 0 && (
+                  <label>
+                    设备路由组
+                    <select
+                      name="routeGroup"
+                      disabled={!!busy}
+                      defaultValue={
+                        availableGroups.includes('default') ? 'default' : availableGroups[0]
+                      }
+                    >
+                      {availableGroups.map((group) => (
+                        <option key={group}>{group}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <button className="button primary" disabled={!!busy || !name.trim()}>
                   {busy === 'issue' ? '签发中…' : '签发设备密钥'}
                 </button>
@@ -333,31 +371,53 @@ function GatewaySettingsContent() {
             <h2>已签发的密钥</h2>
             {data.keys.length ? (
               <ul className="openai-gateway-keys">
-                {data.keys.map((key) => (
-                  <li key={key.id}>
-                    <div>
-                      <strong>{key.name}</strong>
-                      <p className="small muted">
-                        <code>{key.prefix}…</code> ·{' '}
-                        <time dateTime={new Date(key.createdAt).toISOString()}>
-                          {new Date(key.createdAt).toLocaleDateString()}
-                        </time>
-                      </p>
-                    </div>
-                    <button
-                      className="button"
-                      aria-label={`撤销 ${key.name}`}
-                      disabled={!!busy}
-                      onClick={() => {
-                        setFailure('');
-                        setFeedback('');
-                        setRevoking(key);
-                      }}
-                    >
-                      撤销
-                    </button>
-                  </li>
-                ))}
+                {data.keys.map((key) => {
+                  const device = pool.data?.devices.find((row) => row.id === key.id);
+                  const fixed = pool.data?.upstreams.find(
+                    (row) => row.id === device?.fixedUpstreamId,
+                  );
+                  return (
+                    <li key={key.id}>
+                      <div>
+                        <strong>{key.name}</strong>
+                        <p className="small muted">
+                          <code>{key.prefix}…</code> ·{' '}
+                          <time dateTime={new Date(key.createdAt).toISOString()}>
+                            {new Date(key.createdAt).toLocaleDateString()}
+                          </time>
+                        </p>
+                        {device && (
+                          <p className="small muted">
+                            路由组 {device.routeGroup} · {fixed ? `固定 ${fixed.name}` : '自动路由'}
+                          </p>
+                        )}
+                      </div>
+                      <div className="gateway-pool-actions">
+                        {device && (
+                          <button
+                            className="button"
+                            aria-label={`配置 ${key.name} 路由`}
+                            onClick={() => setRouting(device)}
+                          >
+                            配置路由
+                          </button>
+                        )}
+                        <button
+                          className="button"
+                          aria-label={`撤销 ${key.name}`}
+                          disabled={!!busy}
+                          onClick={() => {
+                            setFailure('');
+                            setFeedback('');
+                            setRevoking(key);
+                          }}
+                        >
+                          撤销
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             ) : (
               <p className="muted small">尚未签发开发机密钥。</p>
@@ -370,6 +430,14 @@ function GatewaySettingsContent() {
         <p className="small" role="status">
           {feedback}
         </p>
+      )}
+      {routing && pool.data && (
+        <DeviceRouteDialog
+          device={routing}
+          upstreams={pool.data.upstreams}
+          saved={pool.reload}
+          close={() => setRouting(undefined)}
+        />
       )}
       {issuedKey && <IssuedKeyDialog deviceKey={issuedKey} close={() => setIssuedKey('')} />}
       {revoking && (

@@ -169,7 +169,7 @@ test('owner-only issuance, one-time plaintext, SDK bearer isolation and revocati
   assert.equal((await request(sdkPath + '/models', bearer(upstreamKey))).status, 401);
   const { db } = app.kernel.ctx;
   const storedConfig = db.get<{ encrypted_key: string }>(
-    'SELECT encrypted_key FROM openai_gateway_config WHERE user_id=?',
+    'SELECT encrypted_key FROM openai_gateway_upstreams WHERE user_id=? AND is_default=1',
     owner.id,
   );
   assert.ok(storedConfig?.encrypted_key);

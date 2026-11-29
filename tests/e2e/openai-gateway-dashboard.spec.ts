@@ -42,13 +42,74 @@ const measured: GatewayDashboardMetrics = {
 };
 
 function fixture(days: GatewayDashboardDays): GatewayDashboard {
-  const daily = Array.from({ length: days }, (_, i) => {
-    const date = new Date();
-    const daysAgo = days - i - 1;
-    date.setUTCDate(date.getUTCDate() - daysAgo);
-    return { day: date.toISOString().slice(0, 10), ...(daysAgo === 10 ? measured : empty) };
-  });
-  return { days, totals: days > 10 ? measured : empty, daily };
+  const hourly = days === 1;
+  const hourlyStamp = '2026-11-29 15:00';
+  const daily = hourly
+    ? [{ day: hourlyStamp, ...measured }]
+    : Array.from({ length: days }, (_, i) => {
+        const date = new Date();
+        const daysAgo = days - i - 1;
+        date.setUTCDate(date.getUTCDate() - daysAgo);
+        return { day: date.toISOString().slice(0, 10), ...(daysAgo === 10 ? measured : empty) };
+      });
+  if (days === 7) return { days, totals: empty, daily };
+  const upstream = {
+    id: 'upstream-a',
+    name: '测试上游',
+    status: 'exhausted',
+    ...measured,
+    cacheHits: 3,
+    cacheRequestRate: 75,
+    costUsd: 0.125,
+    estimatedInputTokens: 1200,
+    manualCalls: 0,
+    pricedCalls: 3,
+    partialCalls: 1,
+    budgetUsd: 1,
+    remainingBudgetUsd: 0,
+    reservedUsd: 0,
+    lastUsedAt: null,
+    rateLimited: 0,
+    failovers: 1,
+  };
+  const group = {
+    id: upstream.id,
+    key: 'fixture',
+    name: '测试机器',
+    calls: 4,
+    succeeded: 3,
+    costUsd: 0.125,
+  };
+  return {
+    days,
+    granularity: hourly ? 'hour' : 'day',
+    totals: measured,
+    daily,
+    pool: {
+      granularity: hourly ? 'hour' : 'day',
+      keys: [upstream],
+      logicalRequests: 3,
+      logicalSucceeded: 3,
+      failovers: 1,
+      unattributedCalls: 0,
+      balances: [],
+      daily: hourly
+        ? [
+            {
+              id: upstream.id,
+              day: hourlyStamp,
+              calls: 4,
+              succeeded: 3,
+              costUsd: 0.125,
+              cacheHitRate: 72,
+            },
+          ]
+        : [],
+      models: [],
+      devices: [group],
+      reasons: [{ id: upstream.id, reason: 'insufficient_quota', calls: 1 }],
+    },
+  };
 }
 
 test('gateway dashboard opens from usage, changes period and handles empty and measured days', async ({
@@ -94,10 +155,24 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
   await expect(refresh).toBeEnabled();
   await expect(page.getByRole('combobox', { name: '趋势指标' })).toHaveValue('cacheHitRate');
   await expect(measuredRow.getByRole('cell', { name: '72%', exact: true })).toBeVisible();
+  const pool = page.getByRole('region', { name: '上游密钥报表' });
+  await expect(pool.getByText(/本月预算已用完/)).toBeVisible();
+  await pool.getByText('测试上游', { exact: true }).click();
+  await expect(pool.getByText('3 / 4 次有报告')).toBeVisible();
+  await expect(pool.getByRole('rowheader', { name: '上游额度耗尽' })).toBeVisible();
+  await expect(pool.getByRole('rowheader', { name: '测试机器' })).toBeVisible();
   const overflows = await page.evaluate(
     () => document.documentElement.scrollWidth > innerWidth + 1,
   );
   expect(overflows).toBe(false);
+  await page.getByRole('combobox', { name: '看板时间范围' }).selectOption('1');
+  await expect(page.getByRole('heading', { name: '逐小时趋势 UTC' })).toBeVisible();
+  await page.getByText('查看逐小时明细', { exact: true }).click();
+  const hour = page.getByRole('table', { name: '转发调用逐小时明细' });
+  await expect(hour.getByRole('rowheader', { name: '2026-11-29 15:00' })).toBeVisible();
+  await pool.getByText('测试上游', { exact: true }).click();
+  const keyHour = pool.getByRole('table', { name: '按小时统计（UTC）' });
+  await expect(keyHour.getByRole('rowheader', { name: '2026-11-29 15:00' })).toBeVisible();
   await page.getByRole('radio', { name: '全部用量' }).click();
   await expect(page.getByRole('combobox', { name: '统计时间范围' })).toBeVisible();
 });

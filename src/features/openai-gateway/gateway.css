@@ -79,3 +79,89 @@
   background: var(--surface-alt);
   font-size: var(--font-code);
 }
+
+.gateway-pool-heading,
+.gateway-pool-actions,
+.gateway-pool-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
+.gateway-pool-actions {
+  justify-content: flex-start;
+}
+.gateway-pool-heading h2,
+.gateway-pool-list p {
+  margin: 0;
+}
+.gateway-pool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.gateway-pool-list > li {
+  padding: var(--space-3) 0;
+  overflow-wrap: anywhere;
+}
+.gateway-pool-list > li + li {
+  border-top: 1px solid var(--line);
+}
+.gateway-pool-fields {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.gateway-pool-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+.gateway-pool-fields label {
+  margin: 0;
+  min-width: 0;
+}
+.gateway-pool-fields textarea,
+.gateway-pool-models {
+  overflow-wrap: anywhere;
+}
+.gateway-pool-prices,
+.gateway-pool-probe {
+  min-width: 0;
+}
+.gateway-pool-prices-content {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+.gateway-pool-dialog.modal {
+  width: min(600px, calc(100vw - var(--space-8)));
+  overflow-wrap: anywhere;
+}
+.gateway-pool-prices summary,
+.gateway-pool-probe summary {
+  cursor: pointer;
+}
+@media (max-width: 520px) {
+  .gateway-pool-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .openai-gateway-keys li {
+    flex-wrap: wrap;
+  }
+}
+
+.gateway-pool-fields .gateway-pool-check {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+}
+.gateway-pool-check input {
+  flex: 0 0 auto;
+  width: auto;
+}

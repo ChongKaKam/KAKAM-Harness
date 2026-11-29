@@ -175,3 +175,207 @@ test('dashboard only exposes calls for the current administrator and validates t
   assert.equal(totals.cacheHitRate, null);
   assert.equal(totals.averageDurationMs, null);
 });
+
+test('pool report separates failover attempts, cache samples, UTC periods and current money', async () => {
+  const db = app.kernel.ctx.db;
+  const now = Date.now() - 1000;
+  const day = new Date(now).toISOString().slice(0, 10);
+  const empty = randomUUID(),
+    first = randomUUID(),
+    second = randomUUID(),
+    request = randomUUID();
+  for (const [id, name] of [
+    [first, 'first'],
+    [second, 'second'],
+    [empty, 'unused'],
+  ]) {
+    db.run(
+      `INSERT INTO openai_gateway_upstreams(id,user_id,name,encrypted_key,organization,budget_micros,created_at,updated_at)
+      VALUES(?,?,?,'fixture','org',10000000,?,?)`,
+      id,
+      owner.id,
+      name,
+      now,
+      now,
+    );
+  }
+  db.run(
+    'INSERT INTO openai_gateway_balances VALUES(?,?,?,?)',
+    owner.id,
+    'org',
+    15000000,
+    now - 1000,
+  );
+  const emit = (
+    id: string,
+    no: number,
+    req: string,
+    status: string,
+    code: string | null,
+    cost: number | null,
+    reserved: number,
+    state: string,
+    cached: number | null,
+  ) => {
+    const usageId = randomUUID();
+    const reported = cached !== null;
+    db.run(
+      'INSERT INTO usage VALUES(?,?,?,?,?,?,?,?)',
+      usageId,
+      owner.id,
+      'test',
+      reported ? 100 : null,
+      reported ? 20 : null,
+      reported ? 120 : null,
+      status,
+      new Date(now).toISOString(),
+    );
+    db.run('INSERT INTO openai_gateway_metrics VALUES(?,?,?)', usageId, cached, 120);
+    db.run(
+      `INSERT INTO openai_gateway_attempts(id,request_id,attempt_no,user_id,device_id,upstream_id,organization,project,model,endpoint,
+      started_at,ended_at,status,error_code,cost_micros,reserved_micros,cost_state,usage_id,estimated_input_tokens)
+      VALUES(?,?,?,?,'removed-device',?,'org','project','model','responses',?,?,?,?,?,?,?,?,50)`,
+      randomUUID(),
+      req,
+      no,
+      owner.id,
+      id,
+      now,
+      now,
+      status,
+      code,
+      cost,
+      reserved,
+      state,
+      usageId,
+    );
+  };
+  emit(first, 1, request, 'error', 'insufficient_quota', 0, 0, 'rejected', null);
+  emit(second, 2, request, 'complete', null, 150000, 0, 'estimated', 80);
+  emit(second, 1, randomUUID(), 'cancelled', null, null, 100000, 'unknown', null);
+  const pool = (await read(owner.cookie, '?from=' + day + '&until=' + day)).pool!;
+  assert.equal(pool.logicalRequests, 2);
+  assert.equal(pool.logicalSucceeded, 1);
+  assert.equal(pool.failovers, 1);
+  assert.deepEqual(pool.reasons, [{ id: first, reason: 'insufficient_quota', calls: 1 }]);
+  const a = pool.keys.find((k) => k.id === first)!,
+    b = pool.keys.find((k) => k.id === second)!;
+  assert.equal(a.failed, 1);
+  assert.equal(a.failovers, 1);
+  assert.equal(b.successRate, 50);
+  assert.equal(b.cacheRequestRate, 100);
+  assert.equal(b.cacheHitRate, 80);
+  assert.equal(b.totalTokens, 120);
+  assert.equal(b.estimatedInputTokens, 100);
+  assert.equal(b.costUsd, 0.15);
+  assert.equal(b.reservedUsd, 0.1);
+  assert.equal(b.remainingBudgetUsd, 9.75);
+  assert.equal(pool.balances[0].estimatedRemainingUsd, 14.75);
+  assert.equal(pool.balances[0].unknownCalls, 1);
+  assert.equal(pool.keys.find((k) => k.id === empty)!.cacheHitRate, null);
+  assert.ok(pool.devices.every((d) => d.name.includes('已撤销设备')));
+  assert.equal((await read(secondAdmin.cookie)).pool!.keys.length, 0);
+  assert.equal((await get(owner.cookie, '?from=2021-01-01&until=2024-01-01')).status, 400);
+  assert.equal((await get(owner.cookie, '?until=' + day)).status, 400);
+  const rolling = await read(owner.cookie, '?days=1');
+  assert.equal(rolling.pool!.logicalRequests, 2);
+  assert.equal(rolling.granularity, 'hour');
+  assert.match(rolling.pool!.daily[0].day, /^\d{4}-\d{2}-\d{2} \d{2}:00$/);
+  assert.equal(
+    rolling.daily.reduce((n, b) => n + b.calls, 0),
+    rolling.totals.calls,
+  );
+  assert.equal(rolling.pool!.balances[0].stale, false);
+  assert.equal(rolling.pool!.balances[0].pauseWhenStale, false);
+  db.run(
+    'UPDATE openai_gateway_balances SET confirmed_at=? WHERE user_id=?',
+    now - 31 * 86400000,
+    owner.id,
+  );
+  db.run('INSERT INTO openai_gateway_balance_policies VALUES(?,?,1)', owner.id, 'org');
+  const older = (await read(owner.cookie, '?days=1')).pool!;
+  assert.equal(older.balances[0].stale, true);
+  assert.equal(older.balances[0].pauseWhenStale, true);
+});
+
+test('price settings are scoped per administrator and the rate at dispatch survives a later edit', async () => {
+  const { readGatewayCost, estimateGatewayReservation } =
+    await import('../src/features/openai-gateway/gateway-pricing');
+  const path = origin + '/api/admin/openai-gateway/prices';
+  const model = 'custom-text';
+  const setPrice = (cookie: string, rate: number) =>
+    fetch(path, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        model,
+        tier: 'default',
+        thresholdTokens: 0,
+        input: rate,
+        cached: 0.2,
+        output: 4,
+      }),
+    });
+  assert.equal((await setPrice(member.cookie, 9)).status, 403);
+  assert.equal((await setPrice(owner.cookie, 2)).status, 200);
+  const db = app.kernel.ctx.db,
+    body = { model, input: 'hello', max_output_tokens: 100 };
+  const startedAt = Date.now();
+  const usage = { input: 100, output: 20, cached: 10 };
+  const original = readGatewayCost(db, owner.id, body, usage, startedAt);
+  assert.equal(original.complete, true);
+  assert.equal(original.costMicros, 262);
+  assert.ok(estimateGatewayReservation(db, owner.id, body).constrainedMicros! >= 262);
+  assert.equal(
+    estimateGatewayReservation(db, owner.id, { ...body, tools: [{ type: 'image_generation' }] })
+      .constrainedMicros,
+    null,
+  );
+  assert.equal(readGatewayCost(db, secondAdmin.id, body, usage, startedAt).costMicros, null);
+  assert.equal((await setPrice(owner.cookie, 5)).status, 200);
+  assert.deepEqual(readGatewayCost(db, owner.id, body, usage, startedAt), original);
+  assert.equal(readGatewayCost(db, owner.id, body, usage, Date.now() + 10).costMicros, 532);
+  assert.equal(
+    readGatewayCost(db, owner.id, body, { input: null, output: null, cached: null }, startedAt)
+      .costMicros,
+    null,
+  );
+  assert.equal(
+    readGatewayCost(db, owner.id, body, { input: 0, output: 0, cached: 0 }, startedAt).costMicros,
+    0,
+  );
+  assert.equal(
+    readGatewayCost(db, owner.id, body, { ...usage, cached: null }, startedAt).complete,
+    false,
+  );
+
+  const modern = { model: 'gpt-6.2-sol' },
+    when = Date.UTC(2026, 11, 1);
+  const modernUsage = {
+    input: 12000,
+    cached: 4000,
+    output: 1000,
+    writeTotal: 7000,
+    writes30m: 3000,
+    writes12h: 4000,
+  };
+  assert.equal(readGatewayCost(db, owner.id, modern, modernUsage, when).costMicros, 39900);
+  assert.equal(
+    readGatewayCost(db, owner.id, modern, { ...modernUsage, input: 300000 }, when).costMicros,
+    1226800,
+  );
+  assert.equal(
+    readGatewayCost(db, owner.id, modern, { ...modernUsage, extraCharges: true }, when).complete,
+    false,
+  );
+  assert.equal(
+    readGatewayCost(
+      db,
+      owner.id,
+      { ...modern, tools: [{ type: 'web_search' }] },
+      { ...modernUsage, webSearchCalls: 1 },
+      when,
+    ).costMicros,
+    49900,
+  );
+});

@@ -8,7 +8,22 @@ const maxPayload = 32 * 1024 * 1024;
 export interface RelayResult {
   usage: EmbeddingUsage | null;
   cachedInputTokens: number | null;
+  providerError?: string;
   endedAt?: number;
+  terminal?: boolean;
+  searchCallIds?: Set<string>;
+  standardWebSearch?: boolean;
+  details?: {
+    writes30m?: number;
+    writes12h?: number;
+    writeTotal?: number;
+    model?: string;
+    tier?: string;
+    extraCharges?: boolean;
+    richInput?: boolean;
+    richOutput?: boolean;
+    webSearchCalls?: number;
+  };
   status: 'complete' | 'error' | 'cancelled';
 }
 
@@ -24,6 +39,10 @@ const upstreamCodes = new Set([
   'invalid_request_error',
   'content_policy_violation',
   'billing_hard_limit_reached',
+  'credit_balance_exhausted',
+  'organization_spend_limit_exceeded',
+  'organization_usage_limit_exceeded',
+  'project_spend_limit_exceeded',
 ]);
 export function sdkError(status: number, message: string, providerCode?: unknown) {
   const type =
@@ -42,10 +61,51 @@ export function sdkError(status: number, message: string, providerCode?: unknown
 }
 
 function observe(payload: Record<string, any>, result: RelayResult) {
+  if (
+    payload.error ||
+    payload.type === 'error' ||
+    payload.type === 'response.failed' ||
+    payload.status === 'failed'
+  ) {
+    const code = payload.error?.code ?? payload.response?.error?.code ?? payload.code;
+    if (upstreamCodes.has(code)) result.providerError = code;
+  }
   const reported = payload.response?.usage ?? payload.usage;
   const cached =
     reported?.input_tokens_details?.cached_tokens ?? reported?.prompt_tokens_details?.cached_tokens;
   if (Number.isSafeInteger(cached) && cached >= 0) result.cachedInputTokens = cached;
+  const details = (result.details ??= {});
+  const envelope = payload.response ?? payload;
+  if (typeof envelope.model === 'string') details.model = envelope.model;
+  if (typeof envelope.service_tier === 'string') details.tier = envelope.service_tier;
+  const inputDetails = reported?.input_tokens_details ?? reported?.prompt_tokens_details;
+  const outputDetails = reported?.output_tokens_details ?? reported?.completion_tokens_details;
+  const writeCounts = inputDetails?.cache_write_tokens_details;
+  const capture = (field: 'writes30m' | 'writes12h' | 'writeTotal', value: unknown) => {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+      details[field] = value;
+  };
+  capture('writes30m', writeCounts?.ttl_30m_tokens);
+  capture('writes12h', writeCounts?.ttl_12h_tokens);
+  capture('writeTotal', inputDetails?.cache_write_tokens);
+  if (inputDetails?.image_tokens > 0 || inputDetails?.audio_tokens > 0) details.richInput = true;
+  if (outputDetails?.image_tokens > 0 || outputDetails?.audio_tokens > 0) details.richOutput = true;
+  const observeItem = (item?: { type?: string; id?: string; status?: string }) => {
+    if (item?.type === 'image_generation_call') details.extraCharges = true;
+    if (item?.type !== 'web_search_call') return;
+    if (!result.standardWebSearch || typeof item.id !== 'string' || !item.id) {
+      details.extraCharges = true;
+      return;
+    }
+    // Only completed calls are priced; the same id can occur in several SSE events and the final JSON.
+    if (item.status === 'completed') {
+      (result.searchCallIds ??= new Set()).add(item.id);
+      details.webSearchCalls = result.searchCallIds.size;
+    } else if (item.status === 'failed' || item.status === 'incomplete')
+      details.extraCharges = true;
+  };
+  observeItem(payload.item);
+  if (Array.isArray(envelope.output)) envelope.output.forEach(observeItem);
   const usage = embeddingUsage(reported);
   if (usage) {
     result.usage = {
@@ -56,7 +116,7 @@ function observe(payload: Record<string, any>, result: RelayResult) {
   }
 }
 
-async function readJSON(response: Response) {
+export async function readJSON(response: Response) {
   if (!response.body) throw new HttpError(502, 'OpenAI returned an empty response.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -150,6 +210,7 @@ async function streamResponse(
         if (terminal) {
           // SDKs close after the final event. Account for it immediately instead of
           // waiting for OpenAI to close its HTTP body or the downstream socket to drain.
+          result.terminal = true;
           result.status = failed ? 'error' : 'complete';
           res.end();
           return;
@@ -167,6 +228,70 @@ async function streamResponse(
   }
 }
 
+export interface UpstreamFailure {
+  status: number;
+  code: string | null;
+  retrySeconds: number | null;
+  requestId: string | null;
+  beforeGeneration: boolean;
+}
+
+export async function readFailure(
+  response: Response,
+  result: RelayResult,
+): Promise<UpstreamFailure> {
+  let code: string | null = null;
+  let beforeGeneration = false;
+  if (
+    response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json'
+  ) {
+    try {
+      const payload = await readJSON(response);
+      observe(payload, result);
+      beforeGeneration =
+        !!payload.error &&
+        !payload.usage &&
+        !payload.response &&
+        !payload.choices &&
+        !payload.output &&
+        !payload.item &&
+        !payload.delta;
+      const value = payload.error?.code ?? payload.error?.type;
+      if (upstreamCodes.has(value)) code = value;
+    } catch {
+      /* Retain the upstream HTTP status without reflecting its body. */
+    }
+  } else await response.body?.cancel().catch(() => {});
+  const retry = response.headers.get('retry-after');
+  let seconds = retry && /^\d{1,9}$/.test(retry) ? Number(retry) : null;
+  if (seconds === null && retry && /^[A-Za-z]{3}, /.test(retry)) {
+    const until = Date.parse(retry);
+    if (Number.isFinite(until)) seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  }
+  const requestId = response.headers.get('x-request-id');
+  return {
+    status: response.status >= 400 ? response.status : 502,
+    code,
+    retrySeconds: seconds,
+    beforeGeneration,
+    requestId: requestId && /^[\w.-]{1,200}$/.test(requestId) ? requestId : null,
+  };
+}
+
+export function sendFailure(res: ExpressResponse, failure: UpstreamFailure) {
+  if (failure.retrySeconds !== null) res.set('Retry-After', String(failure.retrySeconds));
+  if (failure.requestId) res.set('x-request-id', failure.requestId);
+  res
+    .status(failure.status)
+    .json(
+      sdkError(
+        failure.status,
+        `OpenAI rejected the request (HTTP ${failure.status}).`,
+        failure.code,
+      ),
+    );
+}
+
 export async function relayResponse(
   response: Response,
   res: ExpressResponse,
@@ -177,28 +302,6 @@ export async function relayResponse(
   const requestId = response.headers.get('x-request-id');
   if (requestId && /^[\w.-]{1,200}$/.test(requestId)) res.set('x-request-id', requestId);
   const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
-  if (!response.ok) {
-    // Never reflect the provider error message. In particular, invalid-key errors echo the key.
-    let code: unknown;
-    if (contentType === 'application/json') {
-      try {
-        const payload = await readJSON(response);
-        observe(payload, result);
-        code = payload.error?.code;
-      } catch {
-        /* retain upstream HTTP status */
-      }
-    } else {
-      await response.body?.cancel().catch(() => {});
-    }
-    const status = response.status >= 400 ? response.status : 502;
-    const retry = response.headers.get('retry-after');
-    if (retry && /^\d{1,9}$/.test(retry)) res.set('Retry-After', retry);
-    res
-      .status(status)
-      .json(sdkError(status, `OpenAI rejected the request (HTTP ${status}).`, code));
-    return;
-  }
   res.status(response.status);
   if (contentType === 'text/event-stream')
     return streamResponse(response, res, result, signal, responses);
@@ -210,6 +313,7 @@ export async function relayResponse(
   observe(payload, result);
   if (payload.error || payload.status === 'failed')
     throw new HttpError(502, 'OpenAI could not complete the request.');
+  result.terminal = true;
   result.status = payload.status === 'incomplete' ? 'error' : 'complete';
   res.json(payload);
 }

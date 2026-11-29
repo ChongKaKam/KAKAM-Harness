@@ -1,0 +1,546 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { createApp } from '../src/server/app';
+import { estimateGatewayReservation } from '../src/features/openai-gateway/gateway-pricing';
+
+const direct = globalThis.fetch;
+const model = 'gpt-pool-test';
+const body = { model, input: 'hello', max_output_tokens: 10 };
+const usage = {
+  input_tokens: 100,
+  output_tokens: 10,
+  total_tokens: 110,
+  input_tokens_details: {
+    cached_tokens: 40,
+    cache_write_tokens: 40,
+    cache_write_tokens_details: { ttl_30m_tokens: 30, ttl_12h_tokens: 10 },
+  },
+};
+const completed = () => Response.json({ status: 'completed', model, usage });
+const reject = (code: string, status = 429, headers?: HeadersInit) =>
+  Response.json({ error: { code, message: 'private upstream detail' } }, { status, headers });
+const admin = '/admin/openai-gateway';
+const calls: Request[] = [];
+let respond: (req: Request) => Response | Promise<Response>;
+let app: Awaited<ReturnType<typeof createApp>>;
+let server: ReturnType<typeof createServer>;
+let base: string, cookie: string, owner: string, dir: string;
+
+function request(
+  path: string,
+  headers: Record<string, string>,
+  payload?: object,
+  method = payload ? 'POST' : 'GET',
+) {
+  return direct(base + '/api' + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...headers },
+    body: payload && JSON.stringify(payload),
+    signal: AbortSignal.timeout(6000),
+  });
+}
+before(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'kh-key-pool-'));
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    calls.push(req);
+    return respond(req);
+  };
+  app = await createApp({
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: dir,
+    secret: 'pool-test-secret-with-at-least-32-characters',
+    secureCookies: false,
+    trustProxy: 0,
+  });
+  server = createServer(app.app);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  base = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+  const response = await request(
+    '/auth/register',
+    {},
+    { email: 'pool@example.test', displayName: 'owner', password: 'demo' },
+  );
+  cookie = response.headers.get('set-cookie')!.split(';')[0];
+  owner = (await response.json()).user.id;
+  app.kernel.ctx.db.run(
+    `INSERT INTO openai_gateway_prices(id,user_id,model,tier,threshold_tokens,effective_at,rates_json)
+    VALUES(?,?,?,'default',0,0,?)`,
+    randomUUID(),
+    owner,
+    model,
+    JSON.stringify({ input: 2, cached: 1, output: 3, write30m: 4, write12h: 5 }),
+  );
+});
+after(async () => {
+  globalThis.fetch = direct;
+  if (server) {
+    const closed = new Promise<void>((r) => server.close(() => r()));
+    server.closeAllConnections();
+    await closed;
+  }
+  if (app) await app.kernel.stop();
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+async function fixture(...configs: Record<string, unknown>[]) {
+  const routeGroup = randomUUID();
+  const keys: { id: string; name: string; apiKey: string }[] = [];
+  for (const [index, extra] of configs.entries()) {
+    const name = routeGroup + '-' + index;
+    const apiKey = 'fixture-' + name;
+    const response = await request(
+      admin + '/upstreams',
+      { cookie },
+      { name, apiKey, routeGroup, ...extra },
+    );
+    assert.equal(response.status, 201);
+    keys.push({ id: (await response.json()).id, name, apiKey });
+  }
+  const issued = await request(admin + '/keys', { cookie }, { name: routeGroup, routeGroup });
+  const token = (await issued.json()).key;
+  assert.equal(issued.status, 201);
+  const auth = { authorization: 'Bearer ' + token };
+  const pool = await (await request(admin + '/pool', { cookie })).json();
+  const deviceId = pool.devices.find((d: { name: string }) => d.name === routeGroup).id;
+  return {
+    keys,
+    auth,
+    deviceId,
+    routeGroup,
+    generate: (headers: Record<string, string> = {}, payload: object = body) =>
+      request('/openai/v1/responses', { ...auth, ...headers }, payload),
+  };
+}
+function attempts(deviceId: string) {
+  return app.kernel.ctx.db.all<{
+    upstream_id: string;
+    request_id: string;
+    attempt_no: number;
+    cost_micros: number | null;
+    cost_state: string;
+    status: string;
+    reserved_micros: number;
+    error_code: string | null;
+    http_status: number | null;
+  }>('SELECT * FROM openai_gateway_attempts WHERE device_id=? ORDER BY rowid', deviceId);
+}
+
+test('sticky sessions retain the upstream, distribute new conversations and keep cache parameters and scope private', async () => {
+  const { keys, generate, deviceId } = await fixture({ weight: 2 }, {});
+  const marker = 'private-thread-' + randomUUID();
+  const start = calls.length;
+  respond = completed;
+  for (const thread of [marker, marker, randomUUID()])
+    assert.equal(
+      (await generate({ 'thread-id': thread }, { ...body, prompt_cache_key: 'local-cache-key' }))
+        .status,
+      200,
+    );
+  const sent = calls.slice(start);
+  assert.deepEqual(
+    sent.map((r) => r.headers.get('authorization')),
+    [keys[0], keys[0], keys[1]].map((k) => 'Bearer ' + k.apiKey),
+  );
+  for (const req of sent) {
+    assert.equal(req.headers.get('thread-id'), null);
+    assert.equal((await req.json()).prompt_cache_key, 'local-cache-key');
+  }
+  const bindings = app.kernel.ctx.db.all<{ session_hash: string }>(
+    'SELECT * FROM openai_gateway_bindings WHERE device_id=?',
+    deviceId,
+  );
+  assert.equal(bindings.length, 2);
+  assert.match(bindings[0].session_hash, /^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(bindings).includes(marker));
+  const rows = attempts(deviceId);
+  // 20 plain * 2, 40 reads * 1, 30 short writes * 4, 10 long writes * 5, 10 output * 3.
+  assert.deepEqual(
+    rows.map((r) => [r.cost_state, r.cost_micros, r.reserved_micros]),
+    Array(3).fill(['estimated', 280, 0]),
+  );
+});
+
+test('a prepaid balance rejection exhausts the entire organization, and one logical request can succeed on independent funds', async () => {
+  const { keys, generate, deviceId } = await fixture(
+    { organization: 'org-a', project: 'proj-one', weight: 4 },
+    { organization: 'org-a', project: 'proj-two', weight: 2 },
+    { organization: 'org-b', project: 'proj-three' },
+  );
+  const start = calls.length;
+  respond = (req) =>
+    req.headers.get('authorization') === 'Bearer ' + keys[0].apiKey
+      ? reject('credit_balance_exhausted')
+      : completed();
+  const response = await generate({ 'thread-id': 'switch-me', 'openai-organization': 'spoofed' });
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    calls.slice(start).map((r) => r.headers.get('OpenAI-Organization')),
+    ['org-a', 'org-b'],
+  );
+  const rows = attempts(deviceId);
+  assert.deepEqual(
+    rows.map((r) => [r.attempt_no, r.upstream_id, r.status, r.cost_state, r.error_code]),
+    [
+      [1, keys[0].id, 'error', 'rejected', 'credit_balance_exhausted'],
+      [2, keys[2].id, 'complete', 'estimated', null],
+    ],
+  );
+  assert.equal(rows[0].request_id, rows[1].request_id);
+  assert.equal(rows[0].reserved_micros, 0);
+  assert.equal(rows[0].cost_micros, 0);
+  assert.equal(
+    app.kernel.ctx.db.get<{ state: string }>(
+      'SELECT state FROM openai_gateway_upstreams WHERE id=?',
+      keys[1].id,
+    )!.state,
+    'exhausted',
+  );
+});
+
+test('a project limit skips siblings in that project and preserves capacity in independent projects', async () => {
+  const { keys, generate, deviceId } = await fixture(
+    { organization: 'org-project-case', project: 'proj-1', weight: 4 },
+    { organization: 'org-project-case', project: 'proj-1', weight: 2 },
+    { organization: 'org-project-case', project: 'proj-2' },
+  );
+  respond = (req) =>
+    req.headers.get('authorization') === 'Bearer ' + keys[0].apiKey
+      ? reject('project_spend_limit_exceeded')
+      : completed();
+  assert.equal((await generate()).status, 200);
+  assert.deepEqual(
+    attempts(deviceId).map((r) => r.upstream_id),
+    [keys[0].id, keys[2].id],
+  );
+});
+
+test('unscoped credentials may fail over once, even if all keys return explicit quota errors', async () => {
+  const { generate, deviceId } = await fixture({}, {}, {});
+  const start = calls.length;
+  respond = () => reject('insufficient_quota');
+  const response = await generate();
+  assert.equal(response.status, 429);
+  assert.equal((await response.json()).error.code, 'insufficient_quota');
+  assert.equal(calls.length - start, 2);
+  assert.equal(new Set(attempts(deviceId).map((r) => r.upstream_id)).size, 2);
+});
+
+test('rate limits cool the shared organization and a started stream never replays on another key', async () => {
+  const { generate, deviceId } = await fixture(
+    { organization: 'org-throttle' },
+    { organization: 'org-throttle' },
+  );
+  respond = () => reject('rate_limit_exceeded', 429, { 'retry-after': '10' });
+  const start = calls.length;
+  assert.equal((await generate()).status, 429);
+  const again = await generate();
+  assert.equal(again.status, 429);
+  assert.ok(Number(again.headers.get('retry-after')) >= 1);
+  assert.equal(calls.length - start, 1);
+  assert.equal(attempts(deviceId).length, 1);
+  const next = await fixture({}, {});
+  respond = () =>
+    new Response(
+      'data: ' +
+        JSON.stringify({ type: 'response.output_text.delta', delta: 'partial' }) +
+        '\n\n' +
+        'data: ' +
+        JSON.stringify({
+          type: 'response.failed',
+          response: { error: { code: 'insufficient_quota' } },
+        }) +
+        '\n\n',
+      { headers: { 'content-type': 'text/event-stream' } },
+    );
+  const streamed = await next.generate({}, { ...body, stream: true });
+  assert.equal(streamed.status, 200);
+  assert.match(await streamed.text(), /partial/);
+  const rows = attempts(next.deviceId);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'error');
+  assert.equal(rows[0].cost_state, 'unknown');
+  assert.ok(rows[0].reserved_micros > 0);
+  assert.equal(rows[0].error_code, 'insufficient_quota');
+  respond = completed;
+  assert.equal((await next.generate()).status, 200);
+  assert.notEqual(attempts(next.deviceId).at(-1)!.upstream_id, rows[0].upstream_id);
+});
+
+test('neither an opaque project history nor a region boundary may cross on fallback', async () => {
+  for (const kind of ['project', 'region'] as const) {
+    const { generate, deviceId } = await fixture(
+      { organization: 'org-opaque-' + kind, project: 'proj-1', region: 'eu', weight: 2 },
+      {
+        organization: 'org-opaque-' + kind,
+        project: 'proj-2',
+        region: kind === 'region' ? 'us' : 'eu',
+      },
+    );
+    const headers = { 'thread-id': 'origin' };
+    respond = completed;
+    assert.equal((await generate(headers)).status, 200);
+    respond = () => reject('project_spend_limit_exceeded');
+    const input =
+      kind === 'project'
+        ? [{ type: 'reasoning', summary: [], encrypted_content: 'opaque' }]
+        : 'follow up';
+    const response = await generate(headers, { ...body, input });
+    assert.equal(response.status, 429);
+    assert.equal(attempts(deviceId).length, 2);
+  }
+});
+
+test('device routes and model catalog restrict what a fixed device can discover or dispatch', async () => {
+  const { keys, auth, deviceId, routeGroup } = await fixture(
+    { models: [model] },
+    { models: ['other'] },
+  );
+  const start = calls.length;
+  respond = () =>
+    Response.json({
+      object: 'list',
+      data: [{ id: model }, { id: 'other' }, { id: 'not-allowed' }],
+    });
+  assert.deepEqual((await (await request('/openai/v1/models', auth)).json()).data, [
+    { id: model },
+    { id: 'other' },
+  ]);
+  assert.equal(
+    (
+      await request(
+        admin + '/keys/' + deviceId + '/route',
+        { cookie },
+        { routeGroup, fixedUpstreamId: keys[0].id },
+        'PATCH',
+      )
+    ).status,
+    200,
+  );
+  assert.deepEqual((await (await request('/openai/v1/models', auth)).json()).data, [{ id: model }]);
+  assert.equal(
+    (await request('/openai/v1/responses', auth, { ...body, model: 'other' })).status,
+    404,
+  );
+  respond = () => reject('insufficient_quota');
+  assert.equal((await request('/openai/v1/responses', auth, body)).status, 429);
+  assert.equal(calls.length - start, 4);
+  assert.deepEqual(
+    attempts(deviceId).map((r) => r.upstream_id),
+    [keys[0].id],
+  );
+});
+
+test('concurrent reservations enforce the exact budget; a transport error retains its uncertainty hold', async () => {
+  const estimate = estimateGatewayReservation(app.kernel.ctx.db, owner, { ...body, store: false });
+  assert.ok(estimate.constrainedMicros);
+  const { generate, deviceId } = await fixture({
+    monthlyBudgetUsd: estimate.constrainedMicros / 1e6,
+    budgetMode: 'enforce',
+  });
+  let notifyStarted!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  respond = async () => {
+    notifyStarted();
+    await waiting;
+    throw new TypeError('unknown network outcome');
+  };
+  const first = generate();
+  await started;
+  try {
+    assert.equal(attempts(deviceId)[0].status, 'pending');
+    assert.equal((await generate()).status, 503);
+  } finally {
+    release();
+  }
+  assert.equal((await first).status, 502);
+  const rows = attempts(deviceId);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].cost_state, 'unknown');
+  assert.equal(rows[0].reserved_micros, estimate.constrainedMicros);
+  assert.equal((await generate()).status, 503);
+});
+
+test('a new gateway process recovers an interrupted attempt without releasing its outstanding hold', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'kh-pool-restart-'));
+  const config = {
+    port: 0,
+    host: '127.0.0.1',
+    dataDir,
+    secret: 'gateway-restart-test-secret-32-characters',
+    secureCookies: false,
+    trustProxy: 0,
+  };
+  let instance = await createApp(config);
+  try {
+    const db = instance.kernel.ctx.db;
+    const now = Date.now();
+    db.run(
+      "INSERT INTO users(id,username,display_name,password_hash,role) VALUES('old-user','u','u','stub','admin')",
+    );
+    db.run(
+      "INSERT INTO openai_gateway_upstreams(id,user_id,name,encrypted_key,created_at,updated_at) VALUES('old-key','old-user','key','stub',?,?)",
+      now,
+      now,
+    );
+    db.run(
+      `INSERT INTO openai_gateway_attempts(id,request_id,attempt_no,user_id,device_id,upstream_id,organization,project,model,
+      endpoint,started_at,reserved_micros) VALUES('old-attempt','request',1,'old-user','device','old-key','','',?,'responses',?,712)`,
+      model,
+      now,
+    );
+    await instance.kernel.stop();
+    instance = await createApp(config);
+    const row = instance.kernel.ctx.db.get<{
+      status: string;
+      cost_state: string;
+      reserved_micros: number;
+      ended_at: number;
+      error_code: string;
+      cost_micros: number | null;
+    }>("SELECT * FROM openai_gateway_attempts WHERE id='old-attempt'");
+    assert.ok(row && row.ended_at >= now);
+    assert.deepEqual(
+      [row.status, row.cost_state, row.reserved_micros, row.cost_micros, row.error_code],
+      ['error', 'unknown', 712, null, 'gateway_interrupted'],
+    );
+    await instance.kernel.stop();
+    instance = await createApp(config);
+    const usageRows = instance.kernel.ctx.db
+      .all(`SELECT u.status,u.input_tokens,u.output_tokens,u.total_tokens,
+      m.cached_input_tokens,m.duration_ms FROM openai_gateway_attempts a JOIN usage u ON u.id=a.usage_id
+      JOIN openai_gateway_metrics m ON m.usage_id=u.id WHERE a.id='old-attempt'`);
+    assert.deepEqual(
+      usageRows.map((row) => ({ ...(row as Record<string, unknown>) })),
+      [
+        {
+          status: 'error',
+          input_tokens: null,
+          output_tokens: null,
+          total_tokens: null,
+          cached_input_tokens: null,
+          duration_ms: null,
+        },
+      ],
+    );
+    assert.equal(
+      instance.kernel.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM usage')!.n,
+      1,
+    );
+  } finally {
+    await instance.kernel.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('an upstream catalog restricts routing to a key that listed the requested model', async () => {
+  const { keys, auth, generate, deviceId } = await fixture({ weight: 4 }, {});
+  respond = (req) =>
+    Response.json({
+      object: 'list',
+      data: [
+        { id: req.headers.get('authorization') === 'Bearer ' + keys[0].apiKey ? 'other' : model },
+      ],
+    });
+  const listing = await request('/openai/v1/models', auth);
+  assert.deepEqual(
+    (await listing.json()).data.map((m: { id: string }) => m.id).sort(),
+    [model, 'other'].sort(),
+  );
+  respond = completed;
+  assert.equal((await generate()).status, 200);
+  assert.equal(attempts(deviceId)[0].upstream_id, keys[1].id);
+});
+
+test('a completed hosted web search is billed once across repeated stream events', async () => {
+  const { generate, deviceId } = await fixture({});
+  const item = { type: 'web_search_call', id: 'search-id', status: 'completed' };
+  const frames = [
+    { type: 'response.output_item.added', item: { ...item, status: 'in_progress' } },
+    { type: 'response.output_item.done', item },
+    { type: 'response.completed', response: { model, usage, output: [item] } },
+  ];
+  respond = () =>
+    new Response(frames.map((frame) => 'data: ' + JSON.stringify(frame) + '\n\n').join(''), {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  const response = await generate({}, { ...body, stream: true, tools: [{ type: 'web_search' }] });
+  await response.text();
+  assert.equal(response.status, 200);
+  const row = attempts(deviceId)[0];
+  assert.equal(row.cost_state, 'estimated');
+  assert.equal(row.cost_micros, 10280);
+});
+
+test('a cheap new key in a heavily used organization does not divert traffic from an underused organization', async () => {
+  const { keys, generate, deviceId } = await fixture(
+    { organization: 'org-more' },
+    { organization: 'org-more' },
+    { organization: 'org-less' },
+  );
+  const db = app.kernel.ctx.db;
+  for (const [key, cost] of [
+    [keys[0], 900000],
+    [keys[2], 100000],
+  ] as const)
+    db.run(
+      `INSERT INTO openai_gateway_attempts(id,request_id,attempt_no,user_id,device_id,upstream_id,
+      organization,project,model,endpoint,started_at,status,cost_micros,cost_state)
+      VALUES(?,?,1,?,?,?,'','','model','responses',?,'complete',?,'estimated')`,
+      randomUUID(),
+      randomUUID(),
+      owner,
+      'another-device',
+      key.id,
+      Date.now(),
+      cost,
+    );
+  respond = completed;
+  assert.equal((await generate()).status, 200);
+  assert.equal(attempts(deviceId)[0].upstream_id, keys[2].id);
+});
+
+test('only opt-in stale balance snapshots pause an organization for both catalog and sticky generation', async () => {
+  const organization = 'org-snapshot';
+  const { keys, auth, generate, deviceId } = await fixture(
+    { organization, weight: 4 },
+    { organization: 'org-backup' },
+  );
+  const confirmedAt = Date.now() - 31 * 24 * 3600_000;
+  const snapshot = { organization, balanceUsd: 100, confirmedAt };
+  assert.equal((await request(admin + '/balances', { cookie }, snapshot, 'PUT')).status, 200);
+  respond = completed;
+  const headers = { 'thread-id': 'balance-snapshot-session' };
+  assert.equal((await generate(headers)).status, 200);
+  assert.equal(attempts(deviceId)[0].upstream_id, keys[0].id);
+  assert.equal(
+    (await request(admin + '/balances', { cookie }, { ...snapshot, pauseWhenStale: true }, 'PUT'))
+      .status,
+    200,
+  );
+  const start = calls.length;
+  respond = () => Response.json({ object: 'list', data: [{ id: model }] });
+  assert.equal((await request('/openai/v1/models', auth)).status, 200);
+  respond = completed;
+  assert.equal((await generate(headers)).status, 200);
+  assert.deepEqual(
+    calls.slice(start).map((r) => r.headers.get('OpenAI-Organization')),
+    ['org-backup', 'org-backup'],
+  );
+  assert.deepEqual(
+    attempts(deviceId).map((r) => r.upstream_id),
+    [keys[0].id, keys[1].id],
+  );
+});

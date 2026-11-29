@@ -1,0 +1,20 @@
+.gateway-dashboard-scroll {
+  max-height: 320px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.gateway-dashboard-scroll table {
+  font-size: var(--font-caption);
+  width: 100%;
+  white-space: nowrap;
+}
+.gateway-dashboard-scroll th,
+.gateway-dashboard-scroll td {
+  text-align: end;
+  padding: var(--space-2);
+  font-weight: 400;
+  font-size: var(--font-caption);
+}
+.gateway-dashboard-scroll th:first-child {
+  text-align: start;
+}

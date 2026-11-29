@@ -1,3 +1,4 @@
+import { readPoolReport } from './pool-report-data';
 import { z } from 'zod';
 import type { Database } from '../../kernel/database';
 import type {
@@ -6,13 +7,23 @@ import type {
   GatewayDashboardMetrics,
 } from './dashboard-types';
 
-const dayCounts = { '7': 7, '30': 30, '90': 90 } as const;
-export const dashboardQuery = z.strictObject({
-  days: z
-    .enum(['7', '30', '90'])
-    .default('7')
-    .transform((days) => dayCounts[days]),
-});
+const dayMs = 86_400_000;
+const dayCounts = { '1': 1, '7': 7, '30': 30, '90': 90 } as const;
+export const dashboardQuery = z
+  .strictObject({
+    days: z
+      .enum(['1', '7', '30', '90'])
+      .default('7')
+      .transform((days) => dayCounts[days]),
+    from: z.iso.date().optional(),
+    until: z.iso.date().optional(),
+  })
+  .refine(
+    ({ from, until }) =>
+      (from === undefined && until === undefined) ||
+      (!!from && !!until && from <= until && Date.parse(until) - Date.parse(from) < 366 * dayMs),
+    '自选区间需同时提供起止日期，最多 366 天。',
+  );
 
 // A period and a UTC day use the same sample definitions. NULL token sums mean
 // nothing was reported; SUM includes genuine zeros.
@@ -45,15 +56,25 @@ export function readGatewayDashboard(
   db: Database,
   userId: string,
   days: GatewayDashboardDays,
+  from?: string,
+  end?: string,
 ): GatewayDashboard {
   const today = new Date();
   today.setUTCHours(0, 0, 0, 0);
-  const dayMs = 86_400_000;
-  const since = today.getTime() - (days - 1) * dayMs;
-  const until = today.getTime() + dayMs;
+  const now = Date.now();
+  const since = from
+    ? Date.parse(from)
+    : days === 1
+      ? now - dayMs
+      : today.getTime() - (days - 1) * dayMs;
+  const until = end ? Date.parse(end) + dayMs : days === 1 ? now + 1 : today.getTime() + dayMs;
+  const hourly = days === 1 && !from;
+  const bucketMs = hourly ? 3600000 : dayMs;
+  const firstDay = Math.floor(since / bucketMs) * bucketMs;
+  const bucketCount = Math.ceil((until - firstDay) / bucketMs);
 
   const samples = `WITH samples AS (
-    SELECT substr(u.created_at,1,10) AS day, u.status, u.input_tokens, u.output_tokens, u.total_tokens,
+    SELECT ${hourly ? "strftime('%Y-%m-%d %H:00', u.created_at)" : 'substr(u.created_at,1,10)'} AS day, u.status, u.input_tokens, u.output_tokens, u.total_tokens,
       CASE WHEN m.cached_input_tokens BETWEEN 0 AND u.input_tokens THEN m.cached_input_tokens END AS cached,
       CASE WHEN u.status='complete' THEN m.duration_ms END AS success_ms
     FROM usage u JOIN openai_gateway_metrics m ON m.usage_id=u.id
@@ -72,9 +93,16 @@ export function readGatewayDashboard(
     new Date(until).toISOString(),
   );
   const buckets = new Map(rows.map(({ day, ...counts }) => [day, withRates(counts)]));
-  const daily = Array.from({ length: days }, (_, offset) => {
-    const day = new Date(since + offset * dayMs).toISOString().slice(0, 10);
+  const daily = Array.from({ length: bucketCount }, (_, offset) => {
+    const timestamp = new Date(firstDay + offset * bucketMs).toISOString();
+    const day = hourly ? timestamp.slice(0, 13).replace('T', ' ') + ':00' : timestamp.slice(0, 10);
     return { day, ...(buckets.get(day) ?? buckets.get('empty')!) };
   });
-  return { days, totals: buckets.get('total')!, daily };
+  return {
+    days,
+    granularity: hourly ? 'hour' : 'day',
+    totals: buckets.get('total')!,
+    daily,
+    pool: readPoolReport(db, userId, since, until, now, hourly),
+  };
 }

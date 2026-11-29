@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { Service, type Context } from 'cordis';
 import { accentColors } from '../shared/appearance';
@@ -584,6 +585,135 @@ export class Database extends Service {
       );
       INSERT INTO openai_gateway_metrics(usage_id)
         SELECT id FROM usage WHERE instr(model_name, '[OpenAI Gateway] ')=1`);
+    });
+    this.transaction(() => {
+      this.connection.exec(`
+        CREATE TABLE IF NOT EXISTS openai_gateway_upstreams (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, encrypted_key TEXT NOT NULL, organization TEXT NOT NULL DEFAULT '',
+          project TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '', route_group TEXT NOT NULL DEFAULT 'default',
+          models_json TEXT NOT NULL DEFAULT '[]', weight INTEGER NOT NULL DEFAULT 1 CHECK(weight>0),
+          budget_micros INTEGER CHECK(budget_micros>=0), budget_mode TEXT NOT NULL DEFAULT 'warn' CHECK(budget_mode IN ('warn','enforce')),
+          enabled INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','exhausted','invalid','cooldown')),
+          cooldown_until INTEGER, state_reason TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          is_default INTEGER NOT NULL DEFAULT 0, legacy_only INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_gateway_default ON openai_gateway_upstreams(user_id) WHERE is_default=1;
+        CREATE INDEX IF NOT EXISTS idx_gateway_route_group ON openai_gateway_upstreams(user_id,route_group);
+        CREATE TABLE IF NOT EXISTS openai_gateway_attempts (
+          id TEXT PRIMARY KEY, request_id TEXT NOT NULL, attempt_no INTEGER NOT NULL,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, device_id TEXT NOT NULL,
+          upstream_id TEXT NOT NULL REFERENCES openai_gateway_upstreams(id) ON DELETE CASCADE,
+          organization TEXT NOT NULL, project TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL,
+          started_at INTEGER NOT NULL, ended_at INTEGER, status TEXT NOT NULL DEFAULT 'pending',
+          error_code TEXT, http_status INTEGER, estimated_input_tokens INTEGER, reserved_micros INTEGER NOT NULL DEFAULT 0,
+          cost_micros INTEGER, price_version TEXT, usage_id TEXT UNIQUE REFERENCES usage(id) ON DELETE SET NULL,
+          cost_state TEXT NOT NULL DEFAULT 'pending', original_cost_state TEXT, original_cost_micros INTEGER,
+          original_reserved_micros INTEGER, reviewed_at INTEGER, UNIQUE(request_id,attempt_no)
+        );
+        CREATE INDEX IF NOT EXISTS idx_gateway_attempt_owner ON openai_gateway_attempts(user_id,started_at);
+        CREATE INDEX IF NOT EXISTS idx_gateway_attempt_upstream ON openai_gateway_attempts(upstream_id,started_at);
+        CREATE INDEX IF NOT EXISTS idx_gateway_attempt_organization ON openai_gateway_attempts(user_id,organization,started_at);
+        CREATE INDEX IF NOT EXISTS idx_gateway_attempt_review ON openai_gateway_attempts(user_id,ended_at,id)
+          WHERE ended_at IS NOT NULL AND cost_state IN ('partial','unknown');
+        CREATE TABLE IF NOT EXISTS openai_gateway_bindings (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, device_id TEXT NOT NULL,
+          model TEXT NOT NULL, session_hash TEXT NOT NULL,
+          organization TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '',
+          upstream_id TEXT NOT NULL REFERENCES openai_gateway_upstreams(id) ON DELETE CASCADE,
+          expires_at INTEGER NOT NULL, PRIMARY KEY(user_id,device_id,model,session_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_gateway_bindings_expire ON openai_gateway_bindings(expires_at);
+        CREATE TABLE IF NOT EXISTS openai_gateway_limits (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, scope TEXT NOT NULL,
+          model TEXT NOT NULL, until_ms INTEGER NOT NULL, PRIMARY KEY(user_id,scope,model)
+        );
+        CREATE TABLE IF NOT EXISTS openai_gateway_balances (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, organization TEXT NOT NULL,
+          balance_micros INTEGER NOT NULL CHECK(balance_micros>=0), confirmed_at INTEGER NOT NULL,
+          PRIMARY KEY(user_id,organization)
+        );
+        CREATE TABLE IF NOT EXISTS openai_gateway_balance_history (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, organization TEXT NOT NULL,
+          balance_micros INTEGER NOT NULL CHECK(balance_micros>=0), confirmed_at INTEGER NOT NULL,
+          PRIMARY KEY(user_id,organization,confirmed_at)
+        );
+        CREATE TABLE IF NOT EXISTS openai_gateway_balance_policies (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, organization TEXT NOT NULL,
+          pause_when_stale INTEGER NOT NULL DEFAULT 0 CHECK(pause_when_stale IN (0,1)),
+          PRIMARY KEY(user_id,organization)
+        );
+        CREATE TABLE IF NOT EXISTS openai_gateway_prices (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          model TEXT NOT NULL, tier TEXT NOT NULL, threshold_tokens INTEGER NOT NULL,
+          effective_at INTEGER NOT NULL, rates_json TEXT NOT NULL,
+          UNIQUE(user_id,model,tier,threshold_tokens,effective_at)
+        );
+      `);
+      if (
+        this.all<{ name: string }>('PRAGMA table_info(openai_gateway_keys)').some(
+          (c) => c.name === 'route_group',
+        )
+      )
+        return;
+      this.connection.exec(`
+        ALTER TABLE openai_gateway_keys ADD COLUMN route_group TEXT NOT NULL DEFAULT 'default';
+        ALTER TABLE openai_gateway_keys ADD COLUMN fixed_upstream_id TEXT REFERENCES openai_gateway_upstreams(id);
+      `);
+      const now = Date.now();
+      // The old runtime always preferred the owner's explicit config over device-specific credentials.
+      for (const row of this.all<{ user_id: string; encrypted_key: string }>(
+        'SELECT * FROM openai_gateway_config',
+      )) {
+        this.run(
+          `INSERT INTO openai_gateway_upstreams(id,user_id,name,encrypted_key,is_default,created_at,updated_at)
+          VALUES(?,?,'默认 OpenAI Key',?,1,?,?)`,
+          randomUUID(),
+          row.user_id,
+          row.encrypted_key,
+          now,
+          now,
+        );
+      }
+      const legacyDevices = this.all<{
+        id: string;
+        user_id: string;
+        name: string;
+        legacy_encrypted_key: string;
+      }>(`
+        SELECT k.id,k.user_id,k.name,k.legacy_encrypted_key FROM openai_gateway_keys k
+        WHERE k.legacy_encrypted_key IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM openai_gateway_upstreams s WHERE s.user_id=k.user_id AND s.is_default=1)
+        ORDER BY k.created_at,k.id`);
+      for (const row of legacyDevices) {
+        let upstreamId = this.get<{ id: string }>(
+          `SELECT id FROM openai_gateway_upstreams
+          WHERE user_id=? AND legacy_only=1 AND encrypted_key=?`,
+          row.user_id,
+          row.legacy_encrypted_key,
+        )?.id;
+        if (!upstreamId) {
+          upstreamId = randomUUID();
+          this.run(
+            `INSERT INTO openai_gateway_upstreams(id,user_id,name,encrypted_key,legacy_only,created_at,updated_at)
+            VALUES(?,?,?,?,1,?,?)`,
+            upstreamId,
+            row.user_id,
+            '旧设备 · ' + row.name,
+            row.legacy_encrypted_key,
+            now,
+            now,
+          );
+        }
+        this.run(
+          'UPDATE openai_gateway_keys SET fixed_upstream_id=? WHERE id=?',
+          upstreamId,
+          row.id,
+        );
+      }
+      this.connection
+        .exec(`UPDATE openai_gateway_keys SET legacy_encrypted_key=NULL WHERE legacy_encrypted_key IS NOT NULL;
+        DELETE FROM openai_gateway_config;`);
     });
     ctx.on('dispose', () => this.connection.close());
   }

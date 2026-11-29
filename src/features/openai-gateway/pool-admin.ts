@@ -1,0 +1,541 @@
+import { randomUUID } from 'node:crypto';
+import type { Context } from 'cordis';
+import { Router } from 'express';
+import { z } from 'zod';
+import type { SecretVault } from '../../kernel/crypto';
+import type { Database } from '../../kernel/database';
+import { HttpError } from '../../kernel/http';
+import { readJSON } from './proxy-response';
+import type {
+  GatewayPool,
+  PoolBalance,
+  PoolDevice,
+  PoolUpstream,
+  PoolReviewAttempt,
+} from './pool-types';
+
+export const apiKeySchema = z
+  .string()
+  .trim()
+  .max(4096)
+  .regex(/^[!-~]+$/, '请输入有效的 OpenAI API Key');
+const label = z
+  .string()
+  .trim()
+  .max(128)
+  .regex(/^[^\p{C}]*$/u);
+const dollars = z.number().min(0).max(1_000_000_000);
+const officialId = z
+  .string()
+  .trim()
+  .max(128)
+  .regex(/^[A-Za-z0-9_-]*$/, '请输入官方组织或项目 ID');
+const settings = z.strictObject({
+  name: label.min(1).max(80),
+  apiKey: apiKeySchema,
+  organization: officialId.optional(),
+  project: officialId.optional(),
+  region: label.optional(),
+  routeGroup: label.min(1).optional(),
+  models: z.array(z.string().trim().min(1).max(200)).max(1000).optional(),
+  weight: z.number().int().min(1).max(1000).optional(),
+  monthlyBudgetUsd: dollars.nullable().optional(),
+  budgetMode: z.enum(['warn', 'enforce']).optional(),
+  enabled: z.boolean().optional(),
+});
+export const deviceRoute = z.strictObject({
+  routeGroup: label.min(1),
+  fixedUpstreamId: z.uuid().nullable(),
+});
+type UpstreamSettings = z.infer<typeof settings>;
+interface UpstreamRow {
+  id: string;
+  user_id: string;
+  name: string;
+  encrypted_key: string;
+  organization: string;
+  project: string;
+  region: string;
+  route_group: string;
+  models_json: string;
+  weight: number;
+  budget_micros: number | null;
+  budget_mode: PoolUpstream['budgetMode'];
+  enabled: number;
+  state: PoolUpstream['state'];
+  state_reason: string | null;
+  cooldown_until: number | null;
+  is_default: number;
+  legacy_only: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export function readCredential(vault: SecretVault, encrypted?: string | null) {
+  if (!encrypted) return;
+  try {
+    const result = apiKeySchema.safeParse(vault.decrypt(encrypted));
+    if (result.success) return result.data;
+  } catch {
+    // Allow administrators to replace unreadable credentials without exposing the vault error.
+  }
+}
+
+function ownedUpstream(db: Database, owner: string, id: string) {
+  const row = db.get<UpstreamRow>(
+    'SELECT * FROM openai_gateway_upstreams WHERE user_id=? AND id=?',
+    owner,
+    id,
+  );
+  if (!row) throw new HttpError(404, '上游 Key 不存在');
+  return row;
+}
+
+function present(row: UpstreamRow, vault: SecretVault, scopeUntil: number): PoolUpstream {
+  const key = readCredential(vault, row.encrypted_key);
+  const until = Math.max(row.cooldown_until ?? 0, scopeUntil);
+  const canCool = row.state === 'ready' || row.state === 'cooldown';
+  const cooling = canCool && until > Date.now();
+  return {
+    id: row.id,
+    name: row.name,
+    organization: row.organization,
+    project: row.project,
+    region: row.region,
+    routeGroup: row.route_group,
+    models: JSON.parse(row.models_json) as string[],
+    weight: row.weight,
+    monthlyBudgetUsd: row.budget_micros === null ? null : row.budget_micros / 1e6,
+    budgetMode: row.budget_mode,
+    enabled: !!row.enabled,
+    state: canCool ? (cooling ? 'cooldown' : 'ready') : row.state,
+    stateReason: cooling ? 'rate_limit_exceeded' : canCool ? null : row.state_reason,
+    cooldownUntil: cooling ? until : null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    isDefault: !!row.is_default,
+    legacyOnly: !!row.legacy_only,
+    maskedKey: key && key.length >= 12 ? '••••' + key.slice(-4) : '••••',
+  };
+}
+
+function preventDuplicate(
+  db: Database,
+  vault: SecretVault,
+  owner: string,
+  key: string,
+  excludeId: string,
+) {
+  const others = db.all<{ encrypted_key: string }>(
+    'SELECT encrypted_key FROM openai_gateway_upstreams WHERE user_id=? AND id<>? AND legacy_only=0',
+    owner,
+    excludeId,
+  );
+  if (others.some((row) => readCredential(vault, row.encrypted_key) === key))
+    throw new HttpError(409, '此 OpenAI Key 已添加');
+}
+
+function inheritQuota(
+  db: Database,
+  owner: string,
+  id: string,
+  organization: string,
+  project: string,
+) {
+  if (!organization) return;
+  const source = db.get<{ state_reason: string }>(
+    `SELECT state_reason FROM openai_gateway_upstreams WHERE user_id=? AND id<>? AND organization=?
+       AND state='exhausted' AND (state_reason<>'project_spend_limit_exceeded' OR (project<>'' AND project=?))
+       ORDER BY (state_reason='project_spend_limit_exceeded') LIMIT 1`,
+    owner,
+    id,
+    organization,
+    project,
+  );
+  if (source)
+    db.run(
+      `UPDATE openai_gateway_upstreams SET state='exhausted',state_reason=?,cooldown_until=NULL
+    WHERE user_id=? AND id=? AND state<>'invalid'`,
+      source.state_reason,
+      owner,
+      id,
+    );
+}
+
+// Called inside a transaction so simultaneous updates cannot create two default keys or duplicate credentials.
+export function createUpstream(
+  db: Database,
+  vault: SecretVault,
+  owner: string,
+  input: UpstreamSettings,
+) {
+  const id = randomUUID();
+  preventDuplicate(db, vault, owner, input.apiKey, id);
+  const hasDefault = !!db.get(
+    'SELECT id FROM openai_gateway_upstreams WHERE user_id=? AND is_default=1',
+    owner,
+  );
+  const now = Date.now();
+  db.run(
+    `INSERT INTO openai_gateway_upstreams(
+    id,user_id,name,encrypted_key,organization,project,region,route_group,models_json,weight,budget_micros,
+    budget_mode,enabled,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id,
+    owner,
+    input.name,
+    vault.encrypt(input.apiKey),
+    input.organization ?? '',
+    input.project ?? '',
+    input.region ?? '',
+    input.routeGroup ?? 'default',
+    JSON.stringify([...new Set(input.models ?? [])]),
+    input.weight ?? 1,
+    input.monthlyBudgetUsd == null ? null : Math.round(input.monthlyBudgetUsd * 1e6),
+    input.budgetMode ?? 'warn',
+    Number(input.enabled ?? true),
+    Number(!hasDefault),
+    now,
+    now,
+  );
+  inheritQuota(db, owner, id, input.organization ?? '', input.project ?? '');
+  return id;
+}
+
+export function rotateUpstream(
+  db: Database,
+  vault: SecretVault,
+  owner: string,
+  id: string,
+  key: string,
+) {
+  const row = ownedUpstream(db, owner, id);
+  preventDuplicate(db, vault, owner, key, id);
+  db.run(
+    `UPDATE openai_gateway_upstreams SET encrypted_key=?,state='ready',state_reason=NULL,
+    cooldown_until=NULL,updated_at=? WHERE user_id=? AND id=?`,
+    vault.encrypt(key),
+    Date.now(),
+    owner,
+    id,
+  );
+  inheritQuota(db, owner, id, row.organization, row.project);
+}
+
+export function validateDeviceRoute(
+  db: Database,
+  owner: string,
+  routeGroup: string,
+  fixedId: string | null,
+  previousId?: string | null,
+) {
+  if (!fixedId) return;
+  const row = ownedUpstream(db, owner, fixedId);
+  if (row.route_group !== routeGroup || (row.legacy_only && row.id !== previousId))
+    throw new HttpError(400, '固定上游需属于所选路由组，且允许此设备使用');
+}
+
+function recover(db: Database, row: UpstreamRow) {
+  const now = Date.now();
+  const clear =
+    "UPDATE openai_gateway_upstreams SET state='ready',state_reason=NULL,cooldown_until=NULL,updated_at=?";
+  if (row.state === 'exhausted' && row.organization) {
+    const projectOnly = row.state_reason === 'project_spend_limit_exceeded';
+    if (projectOnly && row.project) {
+      db.run(
+        clear +
+          " WHERE user_id=? AND organization=? AND project=? AND state='exhausted' AND state_reason='project_spend_limit_exceeded'",
+        now,
+        row.user_id,
+        row.organization,
+        row.project,
+      );
+    } else if (!projectOnly) {
+      db.run(
+        clear +
+          " WHERE user_id=? AND organization=? AND state='exhausted' AND COALESCE(state_reason,'')<>'project_spend_limit_exceeded'",
+        now,
+        row.user_id,
+        row.organization,
+      );
+    }
+  }
+  db.run(clear + ' WHERE user_id=? AND id=?', now, row.user_id, row.id);
+  const scope = scopeOf(row);
+  if (
+    (row.state === 'ready' || row.state === 'cooldown') &&
+    db.get(
+      'SELECT 1 FROM openai_gateway_limits WHERE user_id=? AND scope=? AND until_ms>?',
+      row.user_id,
+      scope,
+      now,
+    )
+  ) {
+    db.run('DELETE FROM openai_gateway_limits WHERE user_id=? AND scope=?', row.user_id, scope);
+    if (row.organization)
+      db.run(
+        clear + " WHERE user_id=? AND organization=? AND state='cooldown'",
+        now,
+        row.user_id,
+        row.organization,
+      );
+  }
+}
+
+function scopeOf(row: UpstreamRow) {
+  return JSON.stringify(row.organization ? [row.organization] : [null, row.id]);
+}
+
+const modelList = z.object({
+  data: z.array(z.object({ id: z.string().min(1).max(200) })).max(10000),
+});
+async function probe(vault: SecretVault, row: UpstreamRow) {
+  const key = readCredential(vault, row.encrypted_key);
+  if (!key) throw new HttpError(503, '上游凭据无法读取，请更换 Key');
+  try {
+    const response = await fetch('https://api.openai.com/v1/models', {
+      headers: {
+        Authorization: 'Bearer ' + key,
+        ...(row.organization && { 'OpenAI-Organization': row.organization }),
+        ...(row.project && { 'OpenAI-Project': row.project }),
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HttpError(502, 'OpenAI 模型列表返回 HTTP ' + response.status);
+    }
+    const { data } = modelList.parse(await readJSON(response));
+    return [...new Set(data.map((entry) => entry.id))].sort();
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, '无法读取 OpenAI 模型列表');
+  }
+}
+
+export function createPoolAdminRouter(ctx: Context, vault: SecretVault) {
+  const router = Router();
+  const db = ctx.db;
+  router.get('/pool', (req, res) => {
+    const owner = req.user!.id;
+    const limits = new Map(
+      db
+        .all<{ scope: string; until_ms: number }>(
+          "SELECT scope,MAX(until_ms) AS until_ms FROM openai_gateway_limits WHERE user_id=? AND model='*' AND until_ms>? GROUP BY scope",
+          owner,
+          Date.now(),
+        )
+        .map((row) => [row.scope, row.until_ms]),
+    );
+    const upstreams = db
+      .all<UpstreamRow>(
+        'SELECT * FROM openai_gateway_upstreams WHERE user_id=? ORDER BY is_default DESC,created_at,id',
+        owner,
+      )
+      .map((row) => present(row, vault, limits.get(scopeOf(row)) ?? 0));
+    const balances = db
+      .all<PoolBalance & { pauseWhenStale: number }>(
+        `SELECT b.organization,b.balance_micros/1000000.0 AS balanceUsd,b.confirmed_at AS confirmedAt,
+        COALESCE(p.pause_when_stale,0) AS pauseWhenStale FROM openai_gateway_balances b
+        LEFT JOIN openai_gateway_balance_policies p ON p.user_id=b.user_id AND p.organization=b.organization
+        WHERE b.user_id=? ORDER BY b.organization`,
+        owner,
+      )
+      .map((b) => ({ ...b, pauseWhenStale: !!b.pauseWhenStale }));
+    const devices = db.all<PoolDevice>(
+      'SELECT id,name,prefix,route_group AS routeGroup,fixed_upstream_id AS fixedUpstreamId FROM openai_gateway_keys WHERE user_id=? ORDER BY created_at DESC,id',
+      owner,
+    );
+    const balanceHistory = db.all<PoolBalance>(
+      `SELECT organization,balance_micros/1000000.0 AS balanceUsd,confirmed_at AS confirmedAt FROM (
+         SELECT h.*,ROW_NUMBER() OVER (PARTITION BY organization ORDER BY confirmed_at DESC) AS rn
+         FROM openai_gateway_balance_history h WHERE user_id=?) WHERE rn<=5 ORDER BY confirmed_at DESC,organization`,
+      owner,
+    );
+    res.json({ upstreams, balances, balanceHistory, devices } satisfies GatewayPool);
+  });
+  router.post('/upstreams', (req, res) => {
+    const input = settings.parse(req.body);
+    const id = db.transaction(() => createUpstream(db, vault, req.user!.id, input));
+    res.status(201).json({ id });
+  });
+  const needsReview =
+    "a.ended_at IS NOT NULL AND a.status IN ('complete','cancelled','error') AND a.cost_state IN ('partial','unknown')";
+  router.get('/reviews', (req, res) => {
+    const owner = req.user!.id;
+    const { offset, limit } = z
+      .strictObject({
+        offset: z.coerce.number().int().nonnegative().default(0),
+        limit: z.coerce.number().int().min(1).max(100).default(50),
+      })
+      .parse(req.query);
+    const attempts = db.all<PoolReviewAttempt>(
+      `SELECT a.id,a.upstream_id AS upstreamId,u.name AS upstreamName,
+      a.device_id AS deviceId,a.model,a.ended_at AS endedAt,a.cost_state AS costState,
+      a.cost_micros/1000000.0 AS estimatedUsd,a.reserved_micros/1000000.0 AS reservedUsd,a.price_version AS priceVersion
+      FROM openai_gateway_attempts a JOIN openai_gateway_upstreams u ON u.id=a.upstream_id AND u.user_id=a.user_id
+      WHERE a.user_id=? AND ${needsReview} ORDER BY a.ended_at DESC,a.id LIMIT ? OFFSET ?`,
+      owner,
+      limit,
+      offset,
+    );
+    const total = db.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM openai_gateway_attempts a WHERE a.user_id=? AND ${needsReview}`,
+      owner,
+    )!.n;
+    res.json({ attempts, total });
+  });
+  router.post('/reviews/:id', (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const owner = req.user!.id;
+    const { amountUsd } = z.strictObject({ amountUsd: dollars }).parse(req.body);
+    const micros = Math.round(amountUsd * 1e6);
+    db.transaction(() => {
+      const changed = db.run(
+        `UPDATE openai_gateway_attempts AS a SET
+        original_cost_state=cost_state,original_cost_micros=cost_micros,original_reserved_micros=reserved_micros,
+        cost_micros=?,reserved_micros=0,cost_state='manual',reviewed_at=?
+        WHERE a.id=? AND a.user_id=? AND ${needsReview}`,
+        micros,
+        Date.now(),
+        id,
+        owner,
+      );
+      if (changed.changes) return;
+      const row = db.get<{ cost_state: string; cost_micros: number | null }>(
+        'SELECT cost_state,cost_micros FROM openai_gateway_attempts WHERE user_id=? AND id=?',
+        owner,
+        id,
+      );
+      if (!row) throw new HttpError(404, '转发记录不存在');
+      if (row.cost_state !== 'manual' || row.cost_micros !== micros)
+        throw new HttpError(409, '当前记录不可核对或已按其他金额确认');
+    });
+    res.json({ ok: true });
+  });
+  router.patch('/upstreams/:id', (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const input = settings.partial().parse(req.body);
+    const owner = req.user!.id;
+    db.transaction(() => {
+      const row = ownedUpstream(db, owner, id);
+      const group = input.routeGroup ?? row.route_group;
+      db.run(
+        `UPDATE openai_gateway_upstreams SET name=?,organization=?,project=?,region=?,route_group=?,models_json=?,
+        weight=?,budget_micros=?,budget_mode=?,enabled=?,updated_at=? WHERE user_id=? AND id=?`,
+        input.name ?? row.name,
+        input.organization ?? row.organization,
+        input.project ?? row.project,
+        input.region ?? row.region,
+        group,
+        input.models ? JSON.stringify([...new Set(input.models)]) : row.models_json,
+        input.weight ?? row.weight,
+        input.monthlyBudgetUsd === undefined
+          ? row.budget_micros
+          : input.monthlyBudgetUsd === null
+            ? null
+            : Math.round(input.monthlyBudgetUsd * 1e6),
+        input.budgetMode ?? row.budget_mode,
+        Number(input.enabled ?? row.enabled),
+        Date.now(),
+        owner,
+        id,
+      );
+      const organization = input.organization ?? row.organization;
+      const project = input.project ?? row.project;
+      const moved = organization !== row.organization || project !== row.project;
+      if (
+        moved &&
+        !input.apiKey &&
+        (organization !== row.organization || row.state_reason === 'project_spend_limit_exceeded')
+      ) {
+        db.run(
+          `UPDATE openai_gateway_upstreams SET state='ready',state_reason=NULL,cooldown_until=NULL
+          WHERE user_id=? AND id=? AND state IN ('exhausted','cooldown')`,
+          owner,
+          id,
+        );
+      }
+      if (input.apiKey !== undefined) rotateUpstream(db, vault, owner, id, input.apiKey);
+      else if (moved) inheritQuota(db, owner, id, organization, project);
+      if (group !== row.route_group)
+        db.run(
+          'UPDATE openai_gateway_keys SET route_group=? WHERE user_id=? AND fixed_upstream_id=?',
+          group,
+          owner,
+          id,
+        );
+    });
+    res.json({ ok: true });
+  });
+  router.post('/upstreams/:id/recover', (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    db.transaction(() => recover(db, ownedUpstream(db, req.user!.id, id)));
+    res.json({ ok: true });
+  });
+  router.post('/upstreams/:id/test', async (req, res) => {
+    const row = ownedUpstream(db, req.user!.id, z.uuid().parse(req.params.id));
+    res.json({ models: await probe(vault, row) });
+  });
+  router.put('/balances', (req, res) => {
+    const {
+      organization,
+      balanceUsd,
+      confirmedAt = Date.now(),
+      pauseWhenStale,
+    } = z
+      .strictObject({
+        organization: officialId.min(1),
+        balanceUsd: dollars,
+        confirmedAt: z.number().int().min(0).max(Date.now()).optional(),
+        pauseWhenStale: z.boolean().optional(),
+      })
+      .parse(req.body);
+    const args = [req.user!.id, organization, Math.round(balanceUsd * 1e6), confirmedAt] as const;
+    db.transaction(() => {
+      db.run(
+        `INSERT INTO openai_gateway_balance_history(user_id,organization,balance_micros,confirmed_at) VALUES(?,?,?,?)
+        ON CONFLICT(user_id,organization,confirmed_at) DO UPDATE SET balance_micros=excluded.balance_micros`,
+        ...args,
+      );
+      db.run(
+        `INSERT INTO openai_gateway_balances(user_id,organization,balance_micros,confirmed_at) VALUES(?,?,?,?)
+        ON CONFLICT(user_id,organization) DO UPDATE SET balance_micros=excluded.balance_micros,confirmed_at=excluded.confirmed_at
+        WHERE excluded.confirmed_at>=openai_gateway_balances.confirmed_at`,
+        ...args,
+      );
+      if (pauseWhenStale !== undefined)
+        db.run(
+          `INSERT INTO openai_gateway_balance_policies(user_id,organization,pause_when_stale) VALUES(?,?,?)
+           ON CONFLICT(user_id,organization) DO UPDATE SET pause_when_stale=excluded.pause_when_stale`,
+          req.user!.id,
+          organization,
+          Number(pauseWhenStale),
+        );
+    });
+    res.json({ ok: true });
+  });
+  router.patch('/keys/:id/route', (req, res) => {
+    const owner = req.user!.id;
+    const id = z.uuid().parse(req.params.id);
+    const { routeGroup, fixedUpstreamId } = deviceRoute.parse(req.body);
+    db.transaction(() => {
+      const row = db.get<{ fixed_upstream_id: string | null }>(
+        'SELECT fixed_upstream_id FROM openai_gateway_keys WHERE user_id=? AND id=?',
+        owner,
+        id,
+      );
+      if (!row) throw new HttpError(404, '转发 Key 不存在');
+      validateDeviceRoute(db, owner, routeGroup, fixedUpstreamId, row.fixed_upstream_id);
+      db.run(
+        'UPDATE openai_gateway_keys SET route_group=?,fixed_upstream_id=? WHERE user_id=? AND id=?',
+        routeGroup,
+        fixedUpstreamId,
+        owner,
+        id,
+      );
+    });
+    res.json({ ok: true });
+  });
+  return router;
+}

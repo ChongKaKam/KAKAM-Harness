@@ -1,18 +1,13 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Activity, Clock3, Database, Hash, RefreshCw } from 'lucide-react';
 import { api } from '../../client/api';
 import { usePatternColors } from '../../client/color-pattern';
 import { Empty, ErrorNote, Spinner, useLoad } from '../../client/components';
-import type { GatewayDashboard, GatewayDashboardDays } from './dashboard-types';
+import type { GatewayDashboard } from './dashboard-types';
+import { count, duration, percent } from './pool-format';
+import { PoolReport } from './pool-report';
 import './dashboard.css';
-
-const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
-const count = (value: number | null) => (value === null ? '—' : numbers.format(value));
-const percent = (value: number | null) => (value === null ? '—' : count(value) + '%');
-function duration(ms: number | null) {
-  if (ms === null) return '—';
-  return ms < 1000 ? count(Math.round(ms)) + ' 毫秒' : count(ms / 1000) + ' 秒';
-}
+import './report-table.css';
 
 const trends = {
   calls: { title: '调用次数', format: count },
@@ -23,20 +18,23 @@ const trends = {
 };
 type Trend = keyof typeof trends;
 
-function DailyTrend({ daily }: Pick<GatewayDashboard, 'daily'>) {
+function PeriodTrend({ daily, granularity }: Pick<GatewayDashboard, 'daily' | 'granularity'>) {
   const [metric, setMetric] = useState<Trend>('calls');
   const colors = usePatternColors();
   const { format, title } = trends[metric];
   const values = daily.map((day) => day[metric]).filter((v) => v !== null);
   const maximum =
     metric === 'successRate' || metric === 'cacheHitRate' ? 100 : Math.max(1, ...values);
-  const activeDays = daily.filter((day) => day.calls > 0).reverse();
+  const activeBuckets = daily.filter((day) => day.calls > 0).reverse();
+  const hourly = granularity === 'hour';
+  const trendTitle = hourly ? '逐小时趋势' : '每日趋势';
+  const detailTitle = hourly ? '逐小时明细' : '逐日明细';
 
   return (
-    <section className="panel gateway-dashboard-trend" aria-label="每日趋势">
+    <section className="panel gateway-dashboard-trend" aria-label={trendTitle}>
       <div className="gateway-dashboard-section-heading">
         <h2>
-          每日趋势 <small>UTC</small>
+          {trendTitle} <small>UTC</small>
         </h2>
         <select
           aria-label="趋势指标"
@@ -86,22 +84,32 @@ function DailyTrend({ daily }: Pick<GatewayDashboard, 'daily'>) {
         <p className="gateway-dashboard-no-samples">所选时段缺少此指标的样本。</p>
       )}
       <details className="gateway-dashboard-history">
-        <summary>查看逐日明细</summary>
-        <div className="gateway-dashboard-scroll" role="region" aria-label="逐日明细" tabIndex={0}>
-          <table aria-label="转发调用逐日明细">
+        <summary>查看{detailTitle}</summary>
+        <div
+          className="gateway-dashboard-scroll"
+          role="region"
+          aria-label={detailTitle}
+          tabIndex={0}
+        >
+          <table aria-label={`转发调用${detailTitle}`}>
             <thead>
               <tr>
-                {['日期（UTC）', '调用', '成功率', '缓存命中率', '平均返回时间', '总 Token'].map(
-                  (h) => (
-                    <th key={h} scope="col">
-                      {h}
-                    </th>
-                  ),
-                )}
+                {[
+                  hourly ? '小时（UTC）' : '日期（UTC）',
+                  '调用',
+                  '成功率',
+                  '缓存命中率',
+                  '平均返回时间',
+                  '总 Token',
+                ].map((h) => (
+                  <th key={h} scope="col">
+                    {h}
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody>
-              {activeDays.map((day) => (
+              {activeBuckets.map((day) => (
                 <tr key={day.day}>
                   <th scope="row">{day.day}</th>
                   <td>{count(day.calls)}</td>
@@ -134,9 +142,12 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
   const { totals } = data;
   if (!totals.calls)
     return (
-      <Empty title="这段时间没有转发调用">
-        可以切换时间范围，或在开发机通过转发密钥发起调用后刷新。
-      </Empty>
+      <>
+        <Empty title="这段时间没有转发调用">
+          可以切换时间范围，或在开发机通过转发密钥发起调用后刷新。
+        </Empty>
+        {data.pool && <PoolReport pool={data.pool} />}
+      </>
     );
 
   const cards = [
@@ -186,7 +197,7 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
         ))}
       </dl>
       <div className="gateway-dashboard-body">
-        <DailyTrend daily={data.daily} />
+        <PeriodTrend daily={data.daily} granularity={data.granularity} />
         <section className="panel gateway-dashboard-breakdown" aria-label="转发明细">
           <h2>Token 明细</h2>
           <dl>
@@ -224,16 +235,24 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
         缓存命中率按有缓存明细的调用计算，等于命中的输入 Token 除以这些调用的输入
         Token。平均返回时间从转发开始计至成功响应结束，包含流式输出。缺少数据的指标显示为「—」。
       </p>
+      {data.pool && <PoolReport pool={data.pool} />}
     </>
   );
 }
 
 export function GatewayDashboardPanel() {
-  const [days, setDays] = useState<GatewayDashboardDays>(7);
-  const report = useLoad(
-    () => api<GatewayDashboard>(`/admin/openai-gateway/dashboard?days=${days}`),
-    [days],
-  );
+  const [range, setRange] = useState('7');
+  const [custom, setCustom] = useState<{ from: string; until: string }>();
+  const today = new Date().toISOString().slice(0, 10);
+  const weekAgo = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
+  const [from, setFrom] = useState(weekAgo);
+  const [until, setUntil] = useState(today);
+  function applyPeriod(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setCustom({ from, until });
+  }
+  const query =
+    range === 'custom' ? custom && new URLSearchParams(custom).toString() : `days=${range}`;
   return (
     <div className="gateway-dashboard">
       <div className="gateway-dashboard-toolbar">
@@ -241,22 +260,65 @@ export function GatewayDashboardPanel() {
           时间范围
           <select
             aria-label="看板时间范围"
-            value={days}
-            onChange={(e) => setDays(Number(e.target.value) as GatewayDashboardDays)}
+            value={range}
+            onChange={(e) => setRange(e.target.value)}
           >
+            <option value="1">最近 24 小时</option>
             {[7, 30, 90].map((n) => (
               <option value={n} key={n}>
                 最近 {n} 天
               </option>
             ))}
+            <option value="custom">自选区间（UTC）</option>
           </select>
         </label>
+        {range === 'custom' && (
+          <form className="gateway-pool-period" onSubmit={applyPeriod}>
+            <label>
+              起始日期
+              <input
+                type="date"
+                value={from}
+                max={until || today}
+                required
+                onChange={(e) => setFrom(e.target.value)}
+              />
+            </label>
+            <label>
+              结束日期
+              <input
+                type="date"
+                value={until}
+                min={from}
+                max={today}
+                required
+                onChange={(e) => setUntil(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="button">
+              应用日期
+            </button>
+          </form>
+        )}
+      </div>
+      {query && <PeriodReport key={query} query={query} />}
+    </div>
+  );
+}
+
+function PeriodReport({ query }: { query: string }) {
+  const report = useLoad(
+    () => api<GatewayDashboard>(`/admin/openai-gateway/dashboard?${query}`),
+    [query],
+  );
+  return (
+    <>
+      <div className="gateway-dashboard-report-actions">
         <button className="button" type="button" onClick={report.reload}>
-          <RefreshCw size={14} aria-hidden="true" />
-          刷新
+          <RefreshCw size={14} aria-hidden="true" /> 刷新
         </button>
       </div>
-      <DashboardReport {...report} data={report.data?.days === days ? report.data : undefined} />
-    </div>
+      <DashboardReport {...report} />
+    </>
   );
 }

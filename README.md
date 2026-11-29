@@ -73,9 +73,10 @@
 
 ## 在开发机上通过本站调用 OpenAI
 
-1. 管理员打开「设置 → 管理员 → OpenAI API 转发」，输入自己的 OpenAI API Key 并保存。网关使用独立加密存储，直接访问 OpenAI 官方 API。转发可用的模型和能力由这把 Key 对应的 OpenAI 项目决定。
-2. 填写设备名称，签发一把 Drift API Key。以 `dsk_` 开头的完整密钥仅在签发成功的弹窗显示一次。OpenAI SDK 的 `base_url` 填本页显示的本站 HTTPS 地址（以 `/api/openai/v1` 结尾），`api_key` 填这把 Drift Key。可以使用 `GET /api/openai/v1/models` 查看对应 OpenAI 项目返回的模型 ID。
-3. 每台服务器或开发机可以各用一把 Drift Key。撤销某把设备密钥后，该设备的后续请求会被拒绝。管理员保存新的 OpenAI Key 后，本人设备的后续调用使用新凭据，扣费归属相应的 OpenAI 项目。
+1. 管理员打开「设置 → 管理员 → OpenAI API 转发」，在上游密钥池添加一把或多把 OpenAI 推理 Key。需要余额兜底时，把允许互为备用的 Key 放入同一路由组。按实际归属填写官方组织、项目和处理区域；同一组织共用一份余额。
+2. 填写设备名称，选择路由组，签发 Drift API Key。以 `dsk_` 开头的完整密钥仅在签发成功时显示一次。OpenAI SDK 的 `base_url` 填本页显示的本站 HTTPS 地址（以 `/api/openai/v1` 结尾），`api_key` 填设备 Key。`GET /api/openai/v1/models` 返回该设备可用的模型目录。
+3. 在设备路由中选择组内自动分配，以启用会话绑定和欠费切换。固定到一把上游的设备只使用指定 Key。每台开发机可以独立签发、修改路由和撤销，已有设备可沿用原地址与凭据。
+4. 可选录入组织余额、Key 月预算、权重和模型费率。已知余额不足时会在出站前改选。若 OpenAI 在开始生成前明确拒绝欠费 Key，网关按计费范围跳过耗尽候选，并在获准的备用 Key 上重试一次。余额和费用都在本站记录，无需 OpenAI Admin Key。[本地账本与兜底示例](docs/OPENAI_GATEWAY_KEY_POOL_DESIGN.md)
 
 ### 在目标服务器配置 Codex CLI
 
@@ -99,7 +100,7 @@ curl -fsSL https://drift.kakamlab.com/export-cc-switch.sh | bash
 
 脚本从本机连接文件读取设备密钥和地址，优先使用最近的 Drift 会话模型。在安装了 CC Switch 的电脑上打开输出的 HTML，点击「导入到 CC Switch」。生成的文件含本机设备密钥，按密钥保管。
 
-管理员从「统计 → 用量统计 → OpenAI 转发看板」查看本人签发密钥的调用，也可从转发设置页打开。看板提供最近 7、30 或 90 天的缓存命中率、成功率、平均返回时间、Token 消耗和每日趋势。[指标定义与接口范围](docs/FEATURES.md#转发看板指标)
+管理员从「统计 → 用量统计 → OpenAI 转发看板」查看本人签发密钥的调用，也可从转发设置页打开。可选择最近 24 小时、7/30/90 天或自选日期，查看设备最终成功率及每把上游 Key 的尝试数、缓存命中率、平均耗时、Token、估算费用、剩余预算和切换原因。[指标定义与接口范围](docs/FEATURES.md#转发看板指标)
 
 ## 聊天并发与再次生成
 

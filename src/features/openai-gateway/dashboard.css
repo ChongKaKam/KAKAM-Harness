@@ -143,26 +143,6 @@
   font-size: var(--font-ui);
   color: var(--muted);
 }
-.gateway-dashboard-scroll {
-  max-height: 320px;
-  overflow: auto;
-  scrollbar-width: thin;
-}
-.gateway-dashboard-scroll table {
-  font-size: var(--font-caption);
-  width: 100%;
-  white-space: nowrap;
-}
-.gateway-dashboard-scroll th,
-.gateway-dashboard-scroll td {
-  text-align: end;
-  padding: var(--space-2);
-  font-weight: 400;
-  font-size: var(--font-caption);
-}
-.gateway-dashboard-scroll th:first-child {
-  text-align: start;
-}
 .gateway-dashboard-breakdown dl {
   display: grid;
   gap: var(--space-2);
@@ -204,4 +184,83 @@
   .gateway-dashboard-metric dt {
     flex-wrap: wrap;
   }
+}
+.gateway-pool-report {
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  min-width: 0;
+  display: grid;
+  gap: var(--space-4);
+}
+.gateway-pool-report h2 {
+  font-size: var(--font-heading-small);
+}
+.gateway-pool-report h3 {
+  font-size: var(--font-ui);
+}
+.gateway-pool-report h4,
+.gateway-key-report small {
+  font-size: var(--font-caption);
+}
+.gateway-key-report small,
+.gateway-key-summary {
+  color: var(--muted);
+  font-weight: normal;
+}
+.gateway-key-report summary {
+  cursor: pointer;
+  padding: var(--space-3) 0;
+  overflow-wrap: anywhere;
+}
+.gateway-key-report,
+.gateway-org-balance {
+  min-width: 0;
+  padding: 0 var(--space-3);
+  background: var(--surface-alt);
+  border-radius: var(--radius-control);
+  margin-top: var(--space-2);
+}
+.gateway-org-balance {
+  padding: var(--space-3);
+}
+.gateway-key-report[open] {
+  padding-bottom: var(--space-3);
+}
+.gateway-key-summary {
+  display: block;
+  margin-inline-start: var(--space-4);
+  font-size: var(--font-caption);
+}
+.gateway-key-metrics {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 152px), 1fr));
+  gap: var(--space-3);
+}
+.gateway-key-metrics dt {
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+.gateway-key-metrics dd {
+  margin: var(--space-1) 0 0;
+  font-size: var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.gateway-pool-report-table,
+.gateway-org-balance dl {
+  margin-top: var(--space-3);
+}
+.gateway-pool-period,
+.gateway-dashboard-report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-2);
+}
+.gateway-dashboard-report-actions {
+  justify-content: flex-end;
+  margin-bottom: var(--space-3);
+}
+.gateway-pool-period label {
+  margin: 0;
 }

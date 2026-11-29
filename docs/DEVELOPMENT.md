@@ -4,20 +4,21 @@
 
 ## 阅读地图
 
-| 文档                                     | 负责回答的问题                                                       |
-| ---------------------------------------- | -------------------------------------------------------------------- |
-| [README](../README.md)                   | 用户如何运行、配置、部署、备份这个应用？                             |
-| [AGENTS.md](../AGENTS.md)                | 模型和开发者工作时必须保持哪些边界、如何验证和交付？                 |
-| 本文                                     | 代码在哪里、改哪一层、怎样同步规范与版本？                           |
-| [ARCHITECTURE.md](ARCHITECTURE.md)       | 引擎、平台、服务、请求、数据与后台生成如何协作？                     |
-| [FEATURES.md](FEATURES.md)               | 如何添加一个包含 server / client 的功能，如何扩展服务与 Adapter？    |
-| [UI_GUIDE.md](UI_GUIDE.md)               | 如何新增 UI 组件并继承颜色、字号、布局与交互规范？                   |
-| [RELEASE.md](RELEASE.md)                 | 如何规范提交、推送并把指定提交安全部署到当前远端服务器？             |
-| [CONTEXT_MANAGER.md](CONTEXT_MANAGER.md) | 自动压缩、轨迹摘要、用户设置、缓存与手动摘要 API                     |
-| [HARNESS.md](HARNESS.md)                 | 新会话资料隔离、工作区工具、发布和指定版本授权、运行与搜索怎样协作？ |
-| [MEMORY_API.md](MEMORY_API.md)           | 三层记忆的 HTTP API、输入限制、权限、幂等、索引和操作状态            |
-| [MEMORY_AGENTS.md](MEMORY_AGENTS.md)     | 如何新增带配套设置 UI 的记忆策略 / Agent，如何复用托管模型调用？     |
-| [MEMORY_DATABASE.md](MEMORY_DATABASE.md) | 如何接入共享 PostgreSQL、迁移、诊断、备份与恢复？                    |
+| 文档                                                   | 负责回答的问题                                                       |
+| ------------------------------------------------------ | -------------------------------------------------------------------- |
+| [README](../README.md)                                 | 用户如何运行、配置、部署、备份这个应用？                             |
+| [AGENTS.md](../AGENTS.md)                              | 模型和开发者工作时必须保持哪些边界、如何验证和交付？                 |
+| 本文                                                   | 代码在哪里、改哪一层、怎样同步规范与版本？                           |
+| [OpenAI 转发密钥池](OPENAI_GATEWAY_KEY_POOL_DESIGN.md) | 会话如何选路、何时欠费切换、本地 Token 估算和手工余额如何记账？      |
+| [ARCHITECTURE.md](ARCHITECTURE.md)                     | 引擎、平台、服务、请求、数据与后台生成如何协作？                     |
+| [FEATURES.md](FEATURES.md)                             | 如何添加一个包含 server / client 的功能，如何扩展服务与 Adapter？    |
+| [UI_GUIDE.md](UI_GUIDE.md)                             | 如何新增 UI 组件并继承颜色、字号、布局与交互规范？                   |
+| [RELEASE.md](RELEASE.md)                               | 如何规范提交、推送并把指定提交安全部署到当前远端服务器？             |
+| [CONTEXT_MANAGER.md](CONTEXT_MANAGER.md)               | 自动压缩、轨迹摘要、用户设置、缓存与手动摘要 API                     |
+| [HARNESS.md](HARNESS.md)                               | 新会话资料隔离、工作区工具、发布和指定版本授权、运行与搜索怎样协作？ |
+| [MEMORY_API.md](MEMORY_API.md)                         | 三层记忆的 HTTP API、输入限制、权限、幂等、索引和操作状态            |
+| [MEMORY_AGENTS.md](MEMORY_AGENTS.md)                   | 如何新增带配套设置 UI 的记忆策略 / Agent，如何复用托管模型调用？     |
+| [MEMORY_DATABASE.md](MEMORY_DATABASE.md)               | 如何接入共享 PostgreSQL、迁移、诊断、备份与恢复？                    |
 
 推荐先读本页的项目结构，再实际打开 `src/features/prompts/`；它是包含私人卡片、设置页和按需模型调用的完整插件实例。涉及登录、模型授权或流式生成时，再读对应 feature 和测试。
 
