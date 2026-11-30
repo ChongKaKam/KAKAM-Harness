@@ -88,6 +88,8 @@ curl -fsSL https://drift.kakamlab.com/install.sh | bash
 
 在提示处粘贴网页签发的 `dsk_` 设备密钥，输入时密钥会隐藏。若检测到本机 `codex-drift` 的正式站连接，可以直接按回车沿用设备密钥。脚本通过模型列表验证连接，并尽量沿用当前已配置的模型。完成后，在项目目录直接运行 `codex`。
 
+Codex 使用 Responses 流式接口。调用本地工具后继续回答、恢复原会话时，网关会按顺序转发 Codex 发来的历史，包括子代理消息、加密的压缩记录和已随请求发送的图片结果。可用工具取决于 CLI 和上游模型。网关校验失败时，错误中的 `param` 会指出具体的历史条目或字段。[转发范围与错误说明](docs/FEATURES.md#openai-api-转发)
+
 脚本会更新 `~/.codex/config.toml`（设置了 `CODEX_HOME` 时使用该目录）。已有配置需要修改时，脚本先备份并显示备份路径。需要恢复时，将备份复制回原来的 `config.toml`。
 
 自建站点或希望使用独立配置时，可在签发弹窗展开「使用独立启动器 codex-drift」，下载安装文件并运行 `bash install-codex-drift.sh`，再通过 `~/.local/bin/codex-drift` 启动。安装文件含设备密钥，请按凭据保管。独立配置位于 `~/.codex-drift`。[Codex 配置参考](https://developers.openai.com/codex/config-reference)

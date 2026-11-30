@@ -312,6 +312,52 @@ test('a disabled site model does not restrict gateway generation or client tools
   }
 });
 
+test('Responses Lite forwards only the native literal flag for its Responses request', async () => {
+  const headers = bearer(await issue('Responses Lite client'));
+  const flag = 'x-openai-internal-codex-responses-lite';
+  const body = {
+    model: sdkModel,
+    input: [
+      { role: 'user', content: 'Check the version' },
+      {
+        type: 'additional_tools',
+        role: 'developer',
+        tools: [{ type: 'function', name: 'read_version' }],
+      },
+    ],
+  };
+  const start = upstreamCalls.length;
+  respond = () => Response.json({ object: 'response', status: 'completed', output: [] });
+  for (const [value, path] of [
+    ['true', 'responses'],
+    ['other', 'responses'],
+    ['true', 'chat/completions'],
+  ]) {
+    const response = await request(
+      sdkPath + '/' + path,
+      {
+        ...headers,
+        [flag]: value,
+        'x-openai-internal-unrelated': 'fixture-only',
+      },
+      path === 'responses'
+        ? body
+        : { model: sdkModel, messages: [{ role: 'user', content: 'Hi' }] },
+    );
+    assert.equal(response.status, 200);
+  }
+  const forwarded = upstreamCalls.slice(start);
+  assert.deepEqual(
+    forwarded.map((req) => req.headers.get(flag)),
+    ['true', null, null],
+  );
+  for (const req of forwarded) {
+    assert.equal(req.headers.get('authorization'), 'Bearer ' + upstreamKey);
+    assert.equal(req.headers.get('x-openai-internal-unrelated'), null);
+  }
+  assert.deepEqual(await forwarded[0].json(), { ...body, store: false });
+});
+
 test('generation rejects stored project references before contacting OpenAI', async () => {
   const headers = bearer(await issue('project isolation'));
   const start = upstreamCalls.length;
@@ -396,6 +442,167 @@ test('Responses uses server credentials and supports an explicit two-turn functi
   });
   assert.ok(rejected.status >= 400 && rejected.status < 500);
   assert.equal(upstreamCalls.length, start + 2);
+});
+
+test('Responses replays native Codex history in order on tool continuation and resume', async () => {
+  const headers = bearer(await issue('native replay'));
+  const prompt = { role: 'user', content: 'Inspect a file' };
+  const toolCall = {
+    type: 'function_call',
+    call_id: 'call_fixture',
+    name: 'read',
+    arguments: '{}',
+  };
+  const output = [
+    {
+      type: 'agent_message',
+      id: 'amsg_fixture',
+      author: 'helper',
+      recipient: 'main',
+      content: [
+        { type: 'input_text', text: 'handoff' },
+        { type: 'encrypted_content', encrypted_content: 'opaque-agent-payload' },
+      ],
+    },
+    { type: 'context_compaction', id: 'cmp_fixture', encrypted_content: 'opaque-summary' },
+    { type: 'compaction_summary', encrypted_content: 'opaque-legacy-summary' },
+    { type: 'image_generation_call', id: 'ig_partial', result: 'aW1n', status: 'generating' },
+    { type: 'image_generation_call', id: 'ig_fixture', result: 'ZmFrZQ==', status: 'completed' },
+    toolCall,
+  ];
+  const inputs: unknown[] = [];
+  respond = async (req) => {
+    const body = await req.json();
+    assert.equal(req.url, officialBase + '/responses');
+    assert.equal(body.store, false);
+    inputs.push(body.input);
+    return Response.json({
+      object: 'response',
+      status: 'completed',
+      output: inputs.length === 1 ? output : [],
+    });
+  };
+  const post = (input: unknown[]) =>
+    request(sdkPath + '/responses', headers, { model: sdkModel, input });
+  const first = await post([prompt]);
+  assert.equal(first.status, 200);
+  const emitted = (await first.json()).output;
+  assert.deepEqual(emitted, output);
+  const toolHistory = [
+    prompt,
+    ...emitted,
+    { type: 'function_call_output', call_id: toolCall.call_id, output: 'fixture' },
+  ];
+  assert.equal((await post(toolHistory)).status, 200);
+  const resumed = [...toolHistory, { role: 'user', content: 'Continue' }];
+  assert.equal((await post(resumed)).status, 200);
+  assert.deepEqual(inputs, [[prompt], toolHistory, resumed]);
+});
+
+test('Responses forwards stateless Codex controls and image generation settings intact', async () => {
+  const headers = bearer(await issue('native controls'));
+  const imageTool = {
+    type: 'image_generation',
+    input_image_mask: { image_url: 'data:image/png;base64,AA==' },
+  };
+  const payload = {
+    model: sdkModel,
+    input: [
+      { type: 'configuration_update', reasoning: { effort: 'high' } },
+      { role: 'user', content: 'Edit the image' },
+      {
+        type: 'tool_search_call',
+        execution: 'client',
+        arguments: { query: 'edit an image' },
+        call_id: 'search_fixture',
+      },
+      {
+        type: 'tool_search_output',
+        execution: 'client',
+        status: 'completed',
+        tools: [imageTool],
+        call_id: 'search_fixture',
+      },
+      { type: 'compaction_trigger' },
+    ],
+    tools: [{ type: 'tool_search', execution: 'client' }, imageTool],
+  };
+  const start = upstreamCalls.length;
+  respond = () => Response.json({ object: 'response', status: 'completed', output: [] });
+  const response = await request(sdkPath + '/responses', headers, payload);
+  assert.equal(response.status, 200);
+  assert.equal(upstreamCalls.length, start + 1);
+  assert.deepEqual(await upstreamCalls[start].json(), { ...payload, store: false });
+});
+
+test('Responses rejects references and incomplete history locally with redacted field diagnostics', async () => {
+  const headers = bearer(await issue('replay diagnostics'));
+  const privateValue = 'private-fixture-value';
+  const prompt = { role: 'user', content: privateValue };
+  const cases = [
+    [{ type: 'item_reference', id: privateValue }, 'stored_reference_not_supported', 'type'],
+    [{ type: privateValue, content: 'inline' }, 'unsupported_item_type', 'type'],
+    [{ type: 'message', id: privateValue }, 'invalid_replay_item', 'content'],
+    [
+      { type: 'agent_message', author: 'helper', recipient: 'main', content: [] },
+      'invalid_replay_item',
+      'content',
+    ],
+    [{ type: 'context_compaction', id: privateValue }, 'invalid_replay_item', 'encrypted_content'],
+    [
+      { type: 'image_generation_call', id: privateValue, status: 'completed', result: null },
+      'invalid_replay_item',
+      'result',
+    ],
+    [
+      { role: 'user', content: [{ type: 'input_file', file_id: privateValue }] },
+      'stored_reference_not_supported',
+      'content[0].file_id',
+    ],
+  ] as const;
+  const start = upstreamCalls.length;
+  for (const [invalid, code, field] of cases) {
+    const response = await request(sdkPath + '/responses', headers, {
+      model: sdkModel,
+      input: [prompt, invalid],
+    });
+    assert.equal(response.status, 400);
+    const { error } = await response.json();
+    assert.equal(error.type, 'invalid_request_error');
+    assert.equal(error.code, code);
+    assert.equal(error.param, 'input[1].' + field);
+    assert.ok(!JSON.stringify(error).includes(privateValue));
+  }
+  const remoteMask = await request(sdkPath + '/responses', headers, {
+    model: sdkModel,
+    input: [prompt],
+    tools: [{ type: 'image_generation', input_image_mask: { file_id: privateValue } }],
+  });
+  assert.equal(remoteMask.status, 400);
+  const { error } = await remoteMask.json();
+  assert.equal(error.code, 'stored_reference_not_supported');
+  assert.equal(error.param, 'tools[0].input_image_mask.file_id');
+  assert.ok(!JSON.stringify(error).includes(privateValue));
+  for (const [invalid, param, code] of [
+    [
+      { previous_response_id: privateValue },
+      'previous_response_id',
+      'stored_reference_not_supported',
+    ],
+    [{ store: true }, 'store', 'invalid_request'],
+  ] as const) {
+    const response = await request(sdkPath + '/responses', headers, {
+      model: sdkModel,
+      input: [prompt],
+      ...invalid,
+    });
+    assert.equal(response.status, 400);
+    const { error } = await response.json();
+    assert.equal(error.code, code);
+    assert.equal(error.param, param);
+    assert.ok(!JSON.stringify(error).includes(privateValue));
+  }
+  assert.equal(upstreamCalls.length, start);
 });
 
 test('Chat Completions delivers SSE before completion and records the final upstream usage once', async () => {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -543,4 +544,336 @@ test('only opt-in stale balance snapshots pause an organization for both catalog
     attempts(deviceId).map((r) => r.upstream_id),
     [keys[0].id, keys[1].id],
   );
+});
+
+for (const stream of [false, true]) {
+  test(`encrypted history from a ${stream ? 'streamed' : 'JSON'} response follows the issuing key across threads`, async () => {
+    const { keys, generate, deviceId } = await fixture(
+      { organization: 'org-other', project: 'proj-other' },
+      { organization: 'org-issuer', project: 'proj-issuer', weight: 10 },
+    );
+    const item = { type: 'reasoning', summary: [], encrypted_content: 'cipher-' + randomUUID() };
+    respond = () => {
+      if (!stream) return Response.json({ status: 'completed', model, usage, output: [item] });
+      const frames = [
+        { type: 'response.output_item.done', output_index: 0, item },
+        { type: 'response.completed', response: { model, usage, status: 'completed' } },
+      ];
+      return new Response(frames.map((f) => 'data: ' + JSON.stringify(f) + '\n\n').join(''), {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    };
+    const parent = await generate({ 'thread-id': randomUUID() }, { ...body, stream });
+    assert.equal(parent.status, 200);
+    assert.ok((await parent.text()).includes(item.encrypted_content));
+    assert.equal(attempts(deviceId)[0].upstream_id, keys[1].id);
+    const replay = { ...body, input: [item, { role: 'user', content: 'Continue.' }] };
+    const start = calls.length;
+    respond = completed;
+    const next = await generate(stream ? {} : { 'thread-id': randomUUID() }, replay);
+    assert.equal(next.status, 200);
+    assert.deepEqual(
+      calls.slice(start).map((r) => r.headers.get('authorization')),
+      ['Bearer ' + keys[1].apiKey],
+    );
+    assert.deepEqual((await calls[start].json()).input, replay.input);
+  });
+}
+
+test('an old encrypted history with unknown origin can resume after pinning its original key', async () => {
+  const { generate, deviceId, keys, routeGroup } = await fixture(
+    { organization: 'org-unrelated-a', project: 'proj-1' },
+    { organization: 'org-unrelated-b', project: 'proj-2' },
+  );
+  const start = calls.length;
+  const cipher = 'private-' + randomUUID();
+  respond = completed;
+  const headers = { 'thread-id': randomUUID() };
+  const payload = {
+    ...body,
+    input: [{ type: 'reasoning', summary: [], encrypted_content: cipher }],
+  };
+  const response = await generate(headers, payload);
+  assert.equal(response.status, 400);
+  const { error } = await response.json();
+  assert.equal(error.code, 'encrypted_history_route_unknown');
+  assert.ok(!JSON.stringify(error).includes(cipher));
+  assert.equal(calls.length, start);
+  assert.equal(attempts(deviceId).length, 0);
+  const configured = await request(
+    admin + '/keys/' + deviceId + '/route',
+    { cookie },
+    { routeGroup, fixedUpstreamId: keys[1].id },
+    'PATCH',
+  );
+  assert.equal(configured.status, 200);
+  const retried = await generate(headers, payload);
+  assert.equal(retried.status, 200);
+  assert.deepEqual(
+    calls.slice(start).map((r) => r.headers.get('authorization')),
+    ['Bearer ' + keys[1].apiKey],
+  );
+});
+
+test('encrypted history from two different upstream projects is rejected locally', async () => {
+  const { keys, generate, deviceId } = await fixture(
+    { organization: 'org-mixed', project: 'proj-a' },
+    { organization: 'org-mixed', project: 'proj-b' },
+  );
+  const items = keys.map(() => ({
+    type: 'reasoning',
+    encrypted_content: randomUUID(),
+    summary: [],
+  }));
+  for (const item of items) {
+    respond = () => Response.json({ status: 'completed', model, usage, output: [item] });
+    assert.equal((await generate({ 'thread-id': randomUUID() })).status, 200);
+  }
+  assert.deepEqual(
+    new Set(attempts(deviceId).map((r) => r.upstream_id)),
+    new Set(keys.map((k) => k.id)),
+  );
+  const start = calls.length;
+  respond = completed;
+  const mixed = await generate({}, { ...body, input: items });
+  assert.equal(mixed.status, 400);
+  assert.equal((await mixed.json()).error.code, 'encrypted_history_scope_conflict');
+  assert.equal(calls.length, start);
+  assert.equal(attempts(deviceId).length, 2);
+});
+
+test('a Codex child with inherited encrypted history uses its parent thread project across models', async () => {
+  const { keys, generate, deviceId } = await fixture(
+    { organization: 'org-parent', project: 'proj-other' },
+    { organization: 'org-parent', project: 'proj-original', weight: 10 },
+  );
+  const parent = randomUUID();
+  respond = completed;
+  assert.equal((await generate({ 'thread-id': parent })).status, 200);
+  assert.equal(attempts(deviceId)[0].upstream_id, keys[1].id);
+  // This preexisting encrypted item did not travel through the response observer.
+  const child = await generate(
+    { 'thread-id': randomUUID(), 'x-codex-parent-thread-id': parent },
+    {
+      ...body,
+      model: 'child-model',
+      input: [{ type: 'reasoning', encrypted_content: randomUUID(), summary: [] }],
+    },
+  );
+  assert.equal(child.status, 200);
+  assert.deepEqual(
+    attempts(deviceId).map((r) => r.upstream_id),
+    [keys[1].id, keys[1].id],
+  );
+});
+
+test('a plaintext Codex child prefers its parent key and falls back when the parent has no credit', async () => {
+  const { keys, generate, deviceId } = await fixture(
+    { organization: 'org-plain-parent-a', project: 'proj-a' },
+    { organization: 'org-plain-parent-b', project: 'proj-b' },
+  );
+  const parent = randomUUID();
+  respond = completed;
+  assert.equal((await generate({ 'thread-id': parent })).status, 200);
+  const issuer = keys.find((key) => key.id === attempts(deviceId)[0].upstream_id)!;
+  const fallback = keys.find((key) => key.id !== issuer.id)!;
+  respond = (req) =>
+    req.headers.get('authorization') === 'Bearer ' + issuer.apiKey
+      ? reject('credit_balance_exhausted')
+      : completed();
+  const child = await generate({ 'thread-id': randomUUID(), 'x-codex-parent-thread-id': parent });
+  assert.equal(child.status, 200);
+  const childAttempts = attempts(deviceId).slice(1);
+  assert.deepEqual(
+    childAttempts.map((a) => [a.upstream_id, a.attempt_no, a.error_code]),
+    [
+      [issuer.id, 1, 'credit_balance_exhausted'],
+      [fallback.id, 2, null],
+    ],
+  );
+  assert.equal(childAttempts[0].request_id, childAttempts[1].request_id);
+});
+
+test('another device in the same pool cannot recover the issuer from matching ciphertext and thread IDs', async () => {
+  const { generate, routeGroup } = await fixture(
+    { organization: 'org-device-scope', project: 'proj-a' },
+    { organization: 'org-device-scope', project: 'proj-b' },
+  );
+  const thread = randomUUID();
+  const item = { type: 'reasoning', summary: [], encrypted_content: randomUUID() };
+  respond = () => Response.json({ status: 'completed', model, usage, output: [item] });
+  assert.equal((await generate({ 'thread-id': thread })).status, 200);
+  const issued = await request(admin + '/keys', { cookie }, { name: 'second-device', routeGroup });
+  assert.equal(issued.status, 201);
+  const auth = { authorization: 'Bearer ' + (await issued.json()).key };
+  const start = calls.length;
+  const copied = await request(
+    '/openai/v1/responses',
+    { ...auth, 'thread-id': thread, 'x-codex-parent-thread-id': thread },
+    { ...body, input: [item] },
+  );
+  assert.equal(copied.status, 400);
+  assert.equal((await copied.json()).error.code, 'encrypted_history_route_unknown');
+  assert.equal(calls.length, start);
+});
+
+test('a rejected request on another project preserves the last successful thread binding for old history', async () => {
+  const { keys, generate, deviceId, routeGroup } = await fixture(
+    { organization: 'org-retain-source', project: 'proj-original' },
+    { organization: 'org-retain-source', project: 'proj-alternate' },
+  );
+  const setPin = (id: string | null) =>
+    request(
+      admin + '/keys/' + deviceId + '/route',
+      { cookie },
+      { routeGroup, fixedUpstreamId: id },
+      'PATCH',
+    );
+  const headers = { 'thread-id': randomUUID() };
+  respond = completed;
+  assert.equal((await setPin(keys[0].id)).status, 200);
+  assert.equal((await generate(headers)).status, 200);
+  assert.equal((await setPin(keys[1].id)).status, 200);
+  respond = () => reject('invalid_request_error', 400);
+  assert.equal((await generate(headers)).status, 400);
+  assert.equal((await setPin(null)).status, 200);
+  respond = completed;
+  const oldHistory = [{ type: 'reasoning', summary: [], encrypted_content: randomUUID() }];
+  const resumed = await generate(headers, { ...body, input: oldHistory });
+  assert.equal(resumed.status, 200);
+  assert.deepEqual(
+    attempts(deviceId).map((r) => [r.upstream_id, r.status]),
+    [
+      [keys[0].id, 'complete'],
+      [keys[1].id, 'error'],
+      [keys[0].id, 'complete'],
+    ],
+  );
+  // A successful turn on the alternate project makes a later unobserved item ambiguous.
+  assert.equal((await setPin(keys[1].id)).status, 200);
+  assert.equal((await generate(headers)).status, 200);
+  assert.equal((await setPin(null)).status, 200);
+  const start = calls.length;
+  const otherOldItem = { type: 'reasoning', summary: [], encrypted_content: randomUUID() };
+  const ambiguous = await generate(headers, { ...body, input: [otherOldItem] });
+  assert.equal(ambiguous.status, 400);
+  assert.equal((await ambiguous.json()).error.code, 'encrypted_history_route_unknown');
+  assert.equal(calls.length, start);
+});
+
+test('a quota rejection on the pinned issuer is returned without sending encrypted input to another project', async () => {
+  const { keys, generate, deviceId, routeGroup } = await fixture(
+    { organization: 'org-pinned-out-of-credit', project: 'proj-original' },
+    { organization: 'org-pinned-with-credit', project: 'proj-other' },
+  );
+  const pinned = await request(
+    admin + '/keys/' + deviceId + '/route',
+    { cookie },
+    { routeGroup, fixedUpstreamId: keys[0].id },
+    'PATCH',
+  );
+  assert.equal(pinned.status, 200);
+  const item = { type: 'reasoning', summary: [], encrypted_content: randomUUID() };
+  respond = () => Response.json({ status: 'completed', model, usage, output: [item] });
+  assert.equal((await generate()).status, 200);
+  const start = calls.length;
+  respond = () => reject('credit_balance_exhausted');
+  const replay = await generate({}, { ...body, input: [item] });
+  assert.equal(replay.status, 429);
+  assert.equal((await replay.json()).error.code, 'credit_balance_exhausted');
+  assert.deepEqual(
+    calls.slice(start).map((r) => r.headers.get('authorization')),
+    ['Bearer ' + keys[0].apiKey],
+  );
+});
+
+test('pinning a device does not permit ciphertext from a replaced unscoped key', async () => {
+  const {
+    keys: [original],
+    generate,
+    deviceId,
+    routeGroup,
+  } = await fixture({});
+  const item = { type: 'reasoning', summary: [], encrypted_content: randomUUID() };
+  respond = () => Response.json({ status: 'completed', model, usage, output: [item] });
+  assert.equal((await generate()).status, 200);
+  const pinned = await request(
+    admin + '/keys/' + deviceId + '/route',
+    { cookie },
+    { routeGroup, fixedUpstreamId: original.id },
+    'PATCH',
+  );
+  assert.equal(pinned.status, 200);
+  const rotated = await request(
+    admin + '/upstreams/' + original.id,
+    { cookie },
+    { apiKey: 'fixture-rotate-' + randomUUID() },
+    'PATCH',
+  );
+  assert.equal(rotated.status, 200);
+  const start = calls.length;
+  const replay = await generate({}, { ...body, input: [item] });
+  assert.equal(replay.status, 400);
+  assert.equal((await replay.json()).error.code, 'encrypted_history_scope_conflict');
+  assert.equal(calls.length, start);
+});
+
+test('a cancelled Codex stream keeps the issuer for an encrypted item already sent to the client', async () => {
+  const { keys, generate, deviceId } = await fixture(
+    { organization: 'org-cut-short', project: 'proj-1' },
+    { organization: 'org-cut-short', project: 'proj-2', weight: 8 },
+  );
+  const item = { type: 'reasoning', encrypted_content: randomUUID(), summary: [] };
+  respond = (upstream) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const frame = { type: 'response.output_item.added', output_index: 0, item };
+          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(frame) + '\n\n'));
+          upstream.signal.addEventListener(
+            'abort',
+            () => controller.error(upstream.signal.reason),
+            { once: true },
+          );
+        },
+      }),
+      { headers: { 'content-type': 'text/event-stream' } },
+    );
+  const stream = await generate({ 'thread-id': randomUUID() }, { ...body, stream: true });
+  assert.equal(stream.status, 200);
+  const reader = stream.body!.getReader();
+  const first = await reader.read();
+  assert.ok(new TextDecoder().decode(first.value).includes(item.encrypted_content));
+  const aborted = once(calls.at(-1)!.signal, 'abort', { signal: AbortSignal.timeout(3000) });
+  await reader.cancel();
+  await aborted;
+  respond = completed;
+  const followUp = await generate(
+    {},
+    { ...body, input: [item, { role: 'user', content: 'Continue.' }] },
+  );
+  assert.equal(followUp.status, 200);
+  assert.deepEqual(
+    attempts(deviceId).map((r) => [r.status, r.upstream_id]),
+    [
+      ['cancelled', keys[1].id],
+      ['complete', keys[1].id],
+    ],
+  );
+});
+
+test('a null encrypted_content field can start a thread in a multi-project pool', async () => {
+  const { generate, deviceId } = await fixture(
+    { organization: 'org-null-a' },
+    { organization: 'org-null-b' },
+  );
+  const input = [
+    { type: 'reasoning', summary: [], encrypted_content: null },
+    { role: 'user', content: 'Hello.' },
+  ];
+  respond = completed;
+  const response = await generate({ 'thread-id': randomUUID() }, { ...body, input });
+  assert.equal(response.status, 200);
+  assert.equal(attempts(deviceId).length, 1);
+  assert.deepEqual((await calls.at(-1)!.json()).input, input);
 });

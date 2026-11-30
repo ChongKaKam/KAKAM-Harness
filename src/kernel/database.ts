@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { Service, type Context } from 'cordis';
 import { accentColors } from '../shared/appearance';
+import { digest } from './crypto';
 export class Database extends Service {
   readonly connection: DatabaseSync;
   constructor(ctx: Context, dir: string) {
@@ -621,9 +622,18 @@ export class Database extends Service {
           model TEXT NOT NULL, session_hash TEXT NOT NULL,
           organization TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '',
           upstream_id TEXT NOT NULL REFERENCES openai_gateway_upstreams(id) ON DELETE CASCADE,
+          credential_hash TEXT, history_mixed INTEGER NOT NULL DEFAULT 0,
           expires_at INTEGER NOT NULL, PRIMARY KEY(user_id,device_id,model,session_hash)
         );
         CREATE INDEX IF NOT EXISTS idx_gateway_bindings_expire ON openai_gateway_bindings(expires_at);
+        CREATE TABLE IF NOT EXISTS openai_gateway_history_origins (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          device_id TEXT NOT NULL REFERENCES openai_gateway_keys(id) ON DELETE CASCADE,
+          content_hash TEXT NOT NULL, upstream_id TEXT NOT NULL, credential_hash TEXT NOT NULL,
+          organization TEXT NOT NULL, project TEXT NOT NULL, region TEXT NOT NULL, expires_at INTEGER NOT NULL,
+          PRIMARY KEY(user_id,device_id,content_hash,upstream_id,credential_hash,organization,project,region)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_gateway_history_expire ON openai_gateway_history_origins(expires_at);
         CREATE TABLE IF NOT EXISTS openai_gateway_limits (
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, scope TEXT NOT NULL,
           model TEXT NOT NULL, until_ms INTEGER NOT NULL, PRIMARY KEY(user_id,scope,model)
@@ -650,6 +660,40 @@ export class Database extends Service {
           UNIQUE(user_id,model,tier,threshold_tokens,effective_at)
         );
       `);
+      const bindingColumns = this.all<{ name: string }>(
+        'PRAGMA table_info(openai_gateway_bindings)',
+      ).map((column) => column.name);
+      if (!bindingColumns.includes('history_mixed'))
+        this.connection.exec(
+          'ALTER TABLE openai_gateway_bindings ADD COLUMN history_mixed INTEGER NOT NULL DEFAULT 0',
+        );
+      if (!bindingColumns.includes('credential_hash')) {
+        this.connection.exec('ALTER TABLE openai_gateway_bindings ADD COLUMN credential_hash TEXT');
+        // Old code bound on dispatch. Only an identifiable, successful Responses attempt proves acceptance.
+        for (const row of this.all<{
+          id: string;
+          user_id: string;
+          encrypted_key: string;
+          updated_at: number;
+        }>(
+          `SELECT u.id,u.user_id,u.encrypted_key,u.updated_at FROM openai_gateway_upstreams u
+           WHERE EXISTS (SELECT 1 FROM openai_gateway_bindings b WHERE b.user_id=u.user_id AND b.upstream_id=u.id
+             AND b.expires_at-86400000>=u.updated_at)`,
+        )) {
+          this.run(
+            `UPDATE openai_gateway_bindings AS b SET credential_hash=?
+             WHERE b.user_id=? AND b.upstream_id=? AND b.expires_at-86400000>=?
+               AND (SELECT COUNT(*)=1 AND MIN(a.status)='complete' AND MIN(a.ended_at) IS NOT NULL
+                      AND MIN(a.endpoint)='responses' AND MIN(a.organization)=b.organization AND MIN(a.project)=b.project
+                    FROM openai_gateway_attempts a WHERE a.user_id=b.user_id AND a.device_id=b.device_id
+                      AND a.model=b.model AND a.upstream_id=b.upstream_id AND a.started_at=b.expires_at-86400000)`,
+            digest(row.encrypted_key),
+            row.user_id,
+            row.id,
+            row.updated_at,
+          );
+        }
+      }
       if (
         this.all<{ name: string }>('PRAGMA table_info(openai_gateway_keys)').some(
           (c) => c.name === 'route_group',

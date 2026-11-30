@@ -2,6 +2,9 @@ import { createHmac, randomUUID } from 'node:crypto';
 import type { Request } from 'express';
 import type { Database } from '../../kernel/database';
 import type { GatewayDevice } from './keys';
+import { digest } from '../../kernel/crypto';
+import { readHistoryOrigins } from './history-origin';
+import { GatewayInputError } from './request-validation';
 import { HttpError } from '../../kernel/http';
 import { estimateGatewayReservation, readGatewayCost } from './gateway-pricing';
 import type { RelayResult, UpstreamFailure } from './proxy-response';
@@ -33,6 +36,7 @@ export interface PoolAttempt {
   id: string;
   startedAt: number;
   reservedMicros: number;
+  confirmBinding: () => void;
 }
 export class PoolUnavailable extends HttpError {
   constructor(
@@ -44,19 +48,57 @@ export class PoolUnavailable extends HttpError {
 }
 const affinityMs = 24 * 3600_000;
 
-export function sessionDigest(req: Request, device: GatewayDevice, body: GatewayBody) {
-  const session = [
+function identifier(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() && value.length <= 512 ? value : undefined;
+}
+
+export function sessionRoute(req: Request, device: GatewayDevice, body: GatewayBody) {
+  const bearer = req.get('authorization')!.slice(7);
+  const thread = [
     req.get('thread-id'),
     req.get('x-drift-session'),
     req.get('session-id'),
     body.prompt_cache_key,
-  ].find((s): s is string => typeof s === 'string' && !!s.trim() && s.length <= 512);
-  if (!session) return null;
-  return createHmac('sha256', req.get('authorization')!.slice(7))
-    .update(
-      JSON.stringify(['gateway-session', device.userId, device.deviceId, body.model, session]),
-    )
-    .digest('hex');
+  ]
+    .map(identifier)
+    .find(Boolean);
+  const parent = identifier(req.get('x-codex-parent-thread-id'));
+  // Preserve the digest scheme used by the first pool release. A resumed thread may now use a different model.
+  const hash = (model: string, id: string) =>
+    createHmac('sha256', bearer)
+      .update(JSON.stringify(['gateway-session', device.userId, device.deviceId, model, id]))
+      .digest('hex');
+  return { bearer, thread, parent, hash, current: thread ? hash(body.model, thread) : null };
+}
+
+type SessionRoute = ReturnType<typeof sessionRoute>;
+interface HistoryBoundary extends Boundary {
+  credentialHash: string | null;
+}
+interface Binding extends HistoryBoundary {
+  expires_at: number;
+  history_mixed: number;
+}
+const bindingColumns =
+  'upstream_id AS id,organization,project,region,credential_hash AS credentialHash,expires_at,history_mixed';
+
+function relatedBindings(db: Database, device: GatewayDevice, route: SessionRoute): Binding[] {
+  if (!route.thread && !route.parent) return [];
+  const models = db.all<{ model: string }>(
+    'SELECT DISTINCT model FROM openai_gateway_bindings WHERE user_id=? AND device_id=?',
+    device.userId,
+    device.deviceId,
+  );
+  const ids = [...new Set([route.thread, route.parent].filter((id): id is string => !!id))];
+  const hashes = models.flatMap(({ model }) => ids.map((id) => [model, route.hash(model, id)]));
+  return db.all<Binding>(
+    `SELECT ${bindingColumns} FROM openai_gateway_bindings
+    WHERE user_id=? AND device_id=? AND (model,session_hash) IN
+    (SELECT value->>0,value->>1 FROM json_each(?)) ORDER BY expires_at DESC`,
+    device.userId,
+    device.deviceId,
+    JSON.stringify(hashes),
+  );
 }
 
 function candidates(db: Database, device: GatewayDevice, now: number) {
@@ -144,21 +186,33 @@ function sameProject(a: Boundary, b: Boundary) {
   );
 }
 
-function hasEncryptedHistory(body: GatewayBody) {
-  if (!Array.isArray(body.input)) return false;
-  return body.input.some(
-    (item) =>
-      item &&
-      typeof item === 'object' &&
-      ('encrypted_content' in item ||
-        (Array.isArray(item.content) &&
-          item.content.some(
-            (part: Record<string, unknown> | null) =>
-              part && typeof part === 'object' && 'encrypted_content' in part,
-          ))),
+function matchesOrigin(origin: HistoryBoundary, key: PoolKey) {
+  if (origin.region !== key.region) return false;
+  if (origin.organization && origin.project)
+    return origin.organization === key.organization && origin.project === key.project;
+  return (
+    origin.id === key.id &&
+    !!origin.credentialHash &&
+    origin.credentialHash === digest(key.encrypted_key) &&
+    (!origin.organization || key.organization === origin.organization) &&
+    (!origin.project || key.project === origin.project)
   );
 }
 
+function ambiguousHistory(): never {
+  throw new GatewayInputError(
+    'encrypted_history_route_unknown',
+    'input',
+    'Drift cannot identify the OpenAI project for this encrypted history. In gateway settings, pin this device to the original OpenAI key and resume the same conversation. If the keys share a project, configure its organization and project IDs.',
+  );
+}
+function conflictingHistory(): never {
+  throw new GatewayInputError(
+    'encrypted_history_scope_conflict',
+    'input',
+    'This encrypted history has no compatible key for the requested model in the device route. Restore access to the original OpenAI project and region, or start a new conversation.',
+  );
+}
 // Balance independent billing organizations first, then credentials within that organization.
 // Unconfirmed organizations use separate per-credential scopes.
 function chooseNewKey(eligible: PoolKey[], projected: number) {
@@ -213,7 +267,7 @@ export function reserveAttempt(
   body: GatewayBody,
   endpoint: string,
   requestId: string,
-  sessionHash: string | null,
+  route: SessionRoute,
   previous?: PoolAttempt,
   catalogAllows?: (key: PoolKey, model: string) => boolean,
 ): PoolAttempt {
@@ -236,27 +290,45 @@ export function reserveAttempt(
     );
     if (pool.length && !keys.length)
       throw new HttpError(404, 'This model is unavailable in the device route group.');
+    const sessionHash = route.current;
     const binding = sessionHash
-      ? db.get<Boundary & { expires_at: number }>(
-          `SELECT upstream_id AS id,organization,project,region,expires_at FROM openai_gateway_bindings
-       WHERE user_id=? AND device_id=? AND model=? AND session_hash=?`,
+      ? db.get<Binding>(
+          `SELECT ${bindingColumns} FROM openai_gateway_bindings
+      WHERE user_id=? AND device_id=? AND model=? AND session_hash=?`,
           device.userId,
           device.deviceId,
           body.model,
           sessionHash,
         )
       : undefined;
-    const anchor = previous?.key ?? binding;
-    const encrypted = hasEncryptedHistory(body);
-    if (encrypted && !anchor && keys.some((k) => !sameProject(k, keys[0])))
-      throw new PoolUnavailable(
-        'Encrypted history needs a fixed upstream key or an existing session in a compatible OpenAI project.',
+    const { origins, unknown } = readHistoryOrigins(db, device, route.bearer, body.input);
+    const encrypted = unknown > 0 || origins.length > 0;
+    const related =
+      (!binding && route.parent) || (encrypted && unknown && !binding?.credentialHash)
+        ? relatedBindings(db, device, route)
+        : [];
+    let compatible = keys;
+    if (encrypted) {
+      // Each directly observed item constrains delivery, even on a manually pinned device.
+      let required: HistoryBoundary[] = origins;
+      if (unknown && !device.fixedUpstreamId) {
+        const lineage = binding?.credentialHash
+          ? [binding]
+          : related.filter((b) => b.credentialHash);
+        if (lineage.some((b) => b.history_mixed)) ambiguousHistory();
+        if (lineage.length) required = required.concat(lineage);
+        else if (pool.some((k) => !sameProject(k, pool[0]))) ambiguousHistory();
+      }
+      compatible = keys.filter((key) => required.every((origin) => matchesOrigin(origin, key)));
+      if (!compatible.length && required.length) conflictingHistory();
+    } else if (binding) compatible = keys.filter((k) => k.region === binding.region);
+    if (previous)
+      compatible = compatible.filter(
+        (k) =>
+          k.id !== previous.key.id &&
+          k.region === previous.key.region &&
+          (!encrypted || sameProject(previous.key, k)),
       );
-    const compatible = keys.filter(
-      (k) =>
-        k.id !== previous?.key.id &&
-        (!anchor || (k.region === anchor.region && (!encrypted || sameProject(anchor, k)))),
-    );
     const ready = readyKeys(db, device, compatible, now);
     const estimate = estimateGatewayReservation(db, device.userId, body);
     const hold = (key: PoolKey) =>
@@ -281,6 +353,11 @@ export function reserveAttempt(
       );
     const key =
       (binding && binding.expires_at > now && eligible.find((k) => k.id === binding.id)) ||
+      (route.parent &&
+        related
+          .filter((b) => b.credentialHash && b.expires_at > now)
+          .map((b) => eligible.find((k) => k.id === b.id))
+          .find(Boolean)) ||
       chooseNewKey(eligible, estimate.reservedMicros ?? 0);
     const id = randomUUID();
     const reservedMicros = hold(key) ?? 0;
@@ -303,23 +380,64 @@ export function reserveAttempt(
       estimate.priceVersion,
       estimate.estimatedInputTokens,
     );
-    if (sessionHash)
+    const credentialHash = digest(key.encrypted_key);
+    const bindingIdentity = [device.userId, device.deviceId, body.model, sessionHash] as const;
+    if (sessionHash) {
+      // Reserve stickiness for concurrent calls. This row cannot attest to a history until delivery.
       db.run(
-        `INSERT INTO openai_gateway_bindings(user_id,device_id,model,session_hash,upstream_id,expires_at,
-        organization,project,region) VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(user_id,device_id,model,session_hash) DO UPDATE SET upstream_id=excluded.upstream_id,
-        expires_at=excluded.expires_at,organization=excluded.organization,project=excluded.project,region=excluded.region`,
-        device.userId,
-        device.deviceId,
-        body.model,
-        sessionHash,
+        `INSERT OR IGNORE INTO openai_gateway_bindings
+        (user_id,device_id,model,session_hash,upstream_id,expires_at,organization,project,region)
+        VALUES(?,?,?,?,?,?,?,?,?)`,
+        ...bindingIdentity,
         key.id,
         now + affinityMs,
         key.organization,
         key.project,
         key.region,
       );
-    return { key, id, startedAt: now, reservedMicros };
+    }
+    const confirmBinding = () => {
+      if (!sessionHash) return;
+      db.transaction(() => {
+        const prior = db.get<Binding>(
+          `SELECT ${bindingColumns} FROM openai_gateway_bindings
+          WHERE user_id=? AND device_id=? AND model=? AND session_hash=?`,
+          ...bindingIdentity,
+        );
+        if (!prior) return;
+        if (endpoint !== 'responses') {
+          // Chat Completions has no Responses ciphertext to attest to.
+          if (!prior.credentialHash)
+            db.run(
+              `UPDATE openai_gateway_bindings SET upstream_id=?,expires_at=?,organization=?,project=?,region=?
+              WHERE user_id=? AND device_id=? AND model=? AND session_hash=?`,
+              key.id,
+              Date.now() + affinityMs,
+              key.organization,
+              key.project,
+              key.region,
+              ...bindingIdentity,
+            );
+          return;
+        }
+        const mixed =
+          prior.history_mixed || (prior.credentialHash && !matchesOrigin(prior, key)) ? 1 : 0;
+        db.run(
+          `UPDATE openai_gateway_bindings SET upstream_id=?,expires_at=?,organization=?,project=?,
+          region=?,credential_hash=?,history_mixed=?
+          WHERE user_id=? AND device_id=? AND model=? AND session_hash=?`,
+          key.id,
+          Date.now() + affinityMs,
+          key.organization,
+          key.project,
+          key.region,
+          credentialHash,
+          mixed,
+          ...bindingIdentity,
+        );
+      });
+    };
+    return { key, id, startedAt: now, reservedMicros, confirmBinding };
   });
 }
 

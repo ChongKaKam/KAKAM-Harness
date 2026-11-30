@@ -12,11 +12,13 @@ import {
   PoolUnavailable,
   reserveAttempt,
   recoverInterruptedAttempts,
-  sessionDigest,
+  sessionRoute,
   settleAttempt,
   type PoolAttempt,
   type PoolKey,
 } from './pool-routing';
+import { createHistoryRecorder } from './history-origin';
+import { GatewayInputError, validateInput, validateTools } from './request-validation';
 import {
   readFailure,
   readJSON,
@@ -28,6 +30,8 @@ import {
 } from './proxy-response';
 
 const prefix = '/openai/v1';
+// Codex uses this fixed format flag when tool declarations are part of the Responses input.
+const responsesLiteHeader = 'x-openai-internal-codex-responses-lite';
 const generation = z.looseObject({
   model: z.string().min(1).max(200),
   stream: z.boolean().optional(),
@@ -43,101 +47,26 @@ const generation = z.looseObject({
   max_tokens: z.number().int().positive().nullish(),
 });
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
-
-// These tool declarations run on the client or perform public web searches. Resource-backed
-// tools (e.g. file search and container execution) would share the upstream project namespace.
-const safeTools = new Set([
-  'function',
-  'custom',
-  'apply_patch',
-  'local_shell',
-  'web_search',
-  'web_search_preview',
-]);
-function validateTools(tools: unknown) {
-  if (!Array.isArray(tools)) throw new HttpError(400, 'Expected an array of tools.');
-  for (const tool of tools) {
-    if (!isObject(tool)) throw new HttpError(400, 'Invalid tool definition.');
-    if (tool.type === 'namespace') validateTools(tool.tools);
-    else if (tool.type === 'tool_search' && tool.execution === 'client') continue;
-    else if (
-      tool.type === 'shell' &&
-      isObject(tool.environment) &&
-      tool.environment.type === 'local'
-    )
-      continue;
-    else if (!safeTools.has(String(tool.type)))
-      throw new HttpError(400, 'This tool is unavailable through the gateway.');
-  }
-}
-
-function validateContent(parts: unknown) {
-  if (!Array.isArray(parts)) return;
-  for (const part of parts) {
-    if (!isObject(part)) continue;
-    if (part.file_id != null || (isObject(part.file) && part.file.file_id != null))
-      throw new HttpError(400, 'Send inline content instead of an OpenAI project file ID.');
-  }
-}
-
-const replayItems = new Set([
-  'message',
-  'additional_tools',
-  'reasoning',
-  'compaction',
-  'function_call',
-  'function_call_output',
-  'custom_tool_call',
-  'custom_tool_call_output',
-  'apply_patch_call',
-  'apply_patch_call_output',
-  'local_shell_call',
-  'local_shell_call_output',
-  'shell_call',
-  'shell_call_output',
-  'tool_search_call',
-  'tool_search_output',
-  'web_search_call',
-]);
-function validateInput(input: unknown, responses: boolean) {
-  if (responses && typeof input === 'string') return;
-  if (!Array.isArray(input))
-    throw new HttpError(400, responses ? 'Provide input.' : 'Provide messages.');
-  for (const item of input) {
-    if (!isObject(item)) throw new HttpError(400, 'Invalid input item.');
-    const type = item.type ?? 'message';
-    if (
-      responses &&
-      (!replayItems.has(String(type)) || (type === 'message' && item.content == null))
-    )
-      throw new HttpError(
-        400,
-        'Send full message and tool history instead of stored item references.',
-      );
-    if (
-      responses &&
-      (type === 'reasoning' || type === 'compaction') &&
-      item.id &&
-      !item.encrypted_content
-    )
-      throw new HttpError(
-        400,
-        'Replay reasoning or compaction items with their encrypted content.',
-      );
-    if (isObject(item.audio) && item.audio.id != null)
-      throw new HttpError(400, 'Stored audio references are unavailable through the gateway.');
-    if (type === 'tool_search_output' || type === 'additional_tools') validateTools(item.tools);
-    validateContent(item.content);
-    validateContent(item.output);
-  }
-}
-
 function generationBody(payload: unknown, responses: boolean) {
   const parsed = generation.safeParse(payload);
-  if (!parsed.success)
-    throw new HttpError(400, 'Invalid generation request or unsupported server-side state.');
+  if (!parsed.success) {
+    const field = parsed.error.issues[0]?.path[0];
+    if (field === 'previous_response_id' || field === 'conversation' || field === 'prompt')
+      throw new GatewayInputError(
+        'stored_reference_not_supported',
+        field,
+        'Send the input inline. This gateway does not resolve stored OpenAI resources.',
+      );
+    const param =
+      typeof field === 'string' && Object.hasOwn(generation.shape, field) ? field : 'body';
+    throw new GatewayInputError(
+      'invalid_request',
+      param,
+      field === 'background' || field === 'store'
+        ? 'This gateway requires stateless, foreground requests.'
+        : 'Invalid generation request.',
+    );
+  }
   const body = parsed.data;
   validateInput(responses ? body.input : body.messages, responses);
   if (body.tools) validateTools(body.tools);
@@ -152,15 +81,19 @@ function handleError(error: unknown, res: Response) {
   const status = error instanceof HttpError ? error.status : 502;
   const message =
     error instanceof HttpError ? error.message : 'Could not complete the OpenAI request.';
+  const { error: sdkDetail } = sdkError(status, message);
+  const detail =
+    error instanceof GatewayInputError
+      ? { ...sdkDetail, code: error.code, param: error.param }
+      : sdkDetail;
   if (!res.headersSent && error instanceof PoolUnavailable && error.retryAt)
     res.set('Retry-After', String(Math.max(1, Math.ceil((error.retryAt - Date.now()) / 1000))));
   if (res.headersSent) {
     // No successful terminal event is emitted for a broken stream.
-    const body = sdkError(status, message);
     res.end(
-      'event: error\ndata: ' + JSON.stringify({ ...body.error, type: 'error', ...body }) + '\n\n',
+      'event: error\ndata: ' + JSON.stringify({ ...detail, type: 'error', error: detail }) + '\n\n',
     );
-  } else res.status(status).json(sdkError(status, message));
+  } else res.status(status).json({ error: detail });
 }
 
 export function createProxyRouter(
@@ -240,6 +173,8 @@ export function createProxyRouter(
             ...(key.organization && { 'OpenAI-Organization': key.organization }),
             ...(key.project && { 'OpenAI-Project': key.project }),
             ...(body && { 'Content-Type': 'application/json' }),
+            ...(responses &&
+              req.get(responsesLiteHeader) === 'true' && { [responsesLiteHeader]: 'true' }),
           },
           body: JSON.stringify(body),
           redirect: 'error',
@@ -308,7 +243,7 @@ export function createProxyRouter(
         try {
           if (!body) return await catalog();
           const requestId = randomUUID();
-          const sessionHash = sessionDigest(req, device, body);
+          const route = sessionRoute(req, device, body);
           let previous: PoolAttempt | undefined;
           let previousFailure: UpstreamFailure | undefined;
           for (;;) {
@@ -321,7 +256,7 @@ export function createProxyRouter(
                 body,
                 endpoint,
                 requestId,
-                sessionHash,
+                route,
                 previous,
                 catalogAllows,
               );
@@ -331,6 +266,9 @@ export function createProxyRouter(
               throw e;
             }
             const result = freshResult();
+            result.onAcceptedOutput = attempt.confirmBinding;
+            if (responses)
+              result.rememberOutput = createHistoryRecorder(db, device, route.bearer, attempt.key);
             const started = performance.now();
             const markAborted = () => {
               result.endedAt ??= performance.now();

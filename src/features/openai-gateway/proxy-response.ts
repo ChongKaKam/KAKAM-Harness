@@ -13,6 +13,8 @@ export interface RelayResult {
   terminal?: boolean;
   searchCallIds?: Set<string>;
   standardWebSearch?: boolean;
+  rememberOutput?: (items: unknown[]) => boolean;
+  onAcceptedOutput?: () => void;
   details?: {
     writes30m?: number;
     writes12h?: number;
@@ -140,6 +142,17 @@ export async function readJSON(response: Response) {
   }
 }
 
+function acceptedOutput(result: RelayResult) {
+  result.onAcceptedOutput?.();
+  result.onAcceptedOutput = undefined;
+}
+
+function observeResponseOutput(output: unknown, completed: boolean, result: RelayResult) {
+  const items = Array.isArray(output) ? output : [];
+  if (items.length) result.rememberOutput?.(items);
+  if (completed || items.some((item) => typeof item?.type === 'string')) acceptedOutput(result);
+}
+
 // Preserve complete event frames, including tool argument deltas and encrypted reasoning.
 // Only error frames are replaced, as providers can include fragments of credentials in errors.
 async function streamResponse(
@@ -185,8 +198,10 @@ async function streamResponse(
           .filter((line) => line.startsWith('data:'))
           .map((line) => line.slice(5).replace(/^ /, ''))
           .join('\n');
-        if (data.trim() === '[DONE]') terminal = !responses;
-        else if (data) {
+        if (data.trim() === '[DONE]') {
+          terminal = !responses;
+          if (terminal) acceptedOutput(result);
+        } else if (data) {
           const payload = JSON.parse(data);
           observe(payload, result);
           if (responses && payload.type === 'response.completed') terminal = true;
@@ -204,6 +219,29 @@ async function streamResponse(
             frame = payload.type
               ? 'event: error\ndata: ' + JSON.stringify({ ...error.error, type: 'error' })
               : 'data: ' + JSON.stringify(error);
+          } else if (
+            responses &&
+            !payload.response?.error &&
+            payload.response?.status !== 'failed'
+          ) {
+            // An added item can precede cancellation. Record its exact opaque value if present.
+            if (
+              (payload.type === 'response.output_item.added' ||
+                payload.type === 'response.output_item.done') &&
+              typeof payload.item?.type === 'string'
+            ) {
+              const hasCiphertext = result.rememberOutput?.([payload.item]);
+              if (hasCiphertext || payload.type === 'response.output_item.done')
+                acceptedOutput(result);
+            } else if (
+              payload.response &&
+              (payload.type === 'response.completed' || payload.type === 'response.incomplete')
+            )
+              observeResponseOutput(
+                payload.response.output,
+                payload.type === 'response.completed',
+                result,
+              );
           }
         }
         const canWrite = res.write(frame + '\n\n');
@@ -313,6 +351,8 @@ export async function relayResponse(
   observe(payload, result);
   if (payload.error || payload.status === 'failed')
     throw new HttpError(502, 'OpenAI could not complete the request.');
+  if (responses) observeResponseOutput(payload.output, payload.status === 'completed', result);
+  else if (Array.isArray(payload.choices) && payload.choices.length) acceptedOutput(result);
   result.terminal = true;
   result.status = payload.status === 'incomplete' ? 'error' : 'complete';
   res.json(payload);
