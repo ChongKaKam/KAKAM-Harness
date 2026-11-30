@@ -27,7 +27,7 @@
 | 能力                | 行为                                                                                                                                                                                          |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 账户                | 邮箱 + 显示名称 + 密码注册（首位为管理员），邮箱登录、旧账户绑定邮箱、资料与密码修改、管理用户和角色                                                                                          |
-| 模型来源            | 仅管理员可见；设置 Base URL / API Key；编辑 / 删除来源；主动探测与定时检查模型列表接口；Responses / Anthropic Messages 文本协议、Jev 决策接口；可选平台链接                                   |
+| 模型来源            | 管理员配置 Base URL、API Key 和协议，探测模型、检查来源状态。支持 Responses、Anthropic Messages、Gemini Interactions 和 Jev 决策协议                                                          |
 | OpenAI API 转发     | 管理员为开发机签发专用密钥，通过本站 HTTPS 地址使用 OpenAI SDK 或 Codex CLI，逐台撤销访问                                                                                                     |
 | 白名单 / 模型注册表 | SQLite `models` 表 + `ModelsService`；手动添加或从探测结果加入；逐模型 LLM / Jev / Embedding / Image 类型、启停、能力、维度与授权；拖动排序与 LLM 默认模型；连通性测试与实际维度诊断          |
 | 聊天                | 私有会话、历史持久化、搜索标题、重命名、删除、SSE 流式回复、默认每用户 5 个并行聊天、离开后后台生成与重连同步、停止生成、会话独立草稿、编辑最后一问及换模型再次生成；按用户和模型记忆思考等级 |
@@ -68,6 +68,8 @@
    对 LLM 可填写该来源支持的上下文窗口与单次最大输出（tokens），并用「测试工具调用」验证一次真实的只读工具往返。此项测试最多调用模型两次。日常问答或多天项目会话的自动压缩设置见[上下文管理](docs/CONTEXT_MANAGER.md#自动压缩如何改变请求)。
 4. 用户自行注册或由管理员创建，然后在模型设置中授予访问权限。管理员可使用所有已启用模型。
 5. 回到「对话」，选择模型并开始聊天。
+
+接入 **Google AI Studio** 时，在「添加来源」选择 **Gemini Interactions**，Base URL 填 `https://generativelanguage.googleapis.com/v1beta`，API Key 填 Google AI Studio 的密钥。保存来源后将模型加入白名单，运行「测试连通性」。按所选模型启用「支持图片输入」和「支持工具调用」，也可运行「测试工具调用」验证两轮续接。此来源用于聊天模型，密钥由服务端加密保存。 [Google Interactions 文档](https://ai.google.dev/gemini-api/docs/interactions)
 
 本地模型在宿主机运行时，容器中使用 `http://host.docker.internal:端口/v1`。容器内的 `localhost` 指向容器自身。
 
@@ -262,7 +264,7 @@ docker compose down
 ```text
 src/
   kernel/                 KH-Kernel、数据库、HTTP 注册、密钥保险库
-  adapters/               模型协议契约、AdapterRegistry、OpenAI 兼容与 Anthropic Messages 实现
+  adapters/               模型协议契约、AdapterRegistry 和各供应商实现
   features/
     auth/                 manifest.ts + server.ts + client.tsx
     users/                manifest.ts + server.ts + client.tsx
@@ -296,7 +298,7 @@ npm run test:e2e
 
 ## 当前范围
 
-- 模型协议支持 OpenAI 兼容 `/models`、流式 `/responses`，非流式 `/embeddings`、`/images/generations`，以及 Anthropic 原生流式 `/messages` 和分页 `/models`。Gemini 原生协议、语音、视频、PDF / 文档解析、通用 Agent 工具执行与文档 RAG 尚未实现；记忆策略可通过托管工具扩展，模型 Skill 工具读取已有实现。
+- 模型协议支持 OpenAI 兼容 `/models`、流式 `/responses`，非流式 `/embeddings`、`/images/generations`，以及 Anthropic 流式 `/messages`、Gemini 流式 `/interactions` 和两者的分页 `/models`。语音、视频、PDF / 文档解析、通用 Agent 工具执行与文档 RAG 尚未实现。记忆策略可通过托管工具扩展，模型 Skill 工具读取已有实现。
 - Mermaid 在回复完成后渲染，流式阶段显示源码；原始 HTML 不执行，远程 Markdown 图片不会自动加载。附件是私有消息的一部分。
 - 用量统计仅记录来源实际上报的 `usage`；缺失、失败、中断明确标记“未上报”，不会用估算数冒充账单。上下文抽屉另提供文本字符占比。没有费用换算或配额计费。
 - 单进程、平台 SQLite 卷加可选独立 PostgreSQL，适合个人与小型团队。每用户同时最多一个生成请求；生成空闲 5 分钟或总计 15 分钟超时。长对话到达保护上限需新建对话。聊天列表按分组展示当前账户全部对话（暂不分页），用量详情最多 200 条，汇总不受详情条数限制。
@@ -359,7 +361,7 @@ npm run test:e2e
 
 ## 排查模型流式回复的延迟
 
-Responses 与 Anthropic Messages 都会逐片转发正文。定位首段延迟时，请同时记录具体模型、来源和思考档位；网关路由和缓冲也会影响结果。
+Responses、Anthropic Messages 和 Gemini Interactions 都会逐片转发正文。定位首段延迟时，请同时记录具体模型、来源和思考档位；网关路由和缓冲也会影响结果。
 
 在「模型设置与授权 → 连通性测试」固定同一个模型、同一档思考程度进行比较。首段文本耗时是应用服务器收到第一段可显示文本的时间，总耗时包含随后输出与结束事件，不包含浏览器到应用的网络时间。若首段快、总耗时慢，检查输出长度和尾部事件；若首段就慢，检查上游排队、推理或中转缓冲。文本片段数不是 Token 数，短回答只有一个片段也不能证明缓冲。
 
@@ -367,13 +369,13 @@ Responses 与 Anthropic Messages 都会逐片转发正文。定位首段延迟�
 
 ## 内容与模型设置
 
-- Responses 与 Anthropic Messages 均向上游请求 `stream: true`，收到文字增量后立即通过 SSE 显示。提交成功后，生成任务由服务器持有；浏览器离开、锁屏、切换应用、断网或关闭标签页不会取消任务。返回时先同步完整消息，再继续接收增量；已经完成则直接显示完整回复。只有主动点击停止、上游错误、生成超时或服务关闭才会结束任务。
+- 文本协议均向上游请求 `stream: true`，收到文字增量后立即通过 SSE 显示。提交成功后，生成任务由服务器持有；浏览器离开、锁屏、切换应用、断网或关闭标签页不会取消任务。返回时先同步完整消息，再继续接收增量；已经完成则直接显示完整回复。只有主动点击停止、上游错误、生成超时或服务关闭才会结束任务。
 - 后台生成限于当前服务器进程，重启或重新部署不会自动续跑模型请求：已保存的部分回复保留，异常重启的未完成记录标记为失败。客户端恢复连接只订阅结果，不重新提交模型请求；同一个提交 ID 的重试也不会重复调用模型。
 - 正在持续输出的长回复不会再在固定 180 秒中断：连续 5 分钟没有新进度或总时长达到 15 分钟才超时。失败会在回复下方保留具体、安全的原因；旧消息若没有记录原因仍显示“回复未完成”。
 - 最后一条提问可点击“编辑提问”，在原输入框中修改并发送，替换该轮问答；取消编辑会恢复尚未发送的草稿。最近一次回复失败或手动停止后可点击“重新输出”，保留原提问并使用当前选定模型重新生成。被替换调用的真实 Token 用量仍保留在统计中。
 - 输入框使用 Tiptap 实时富文本编辑，直接显示渲染结果，无需切换编辑与预览。格式工具栏默认隐藏，可在加号菜单勾选「显示文本格式」打开，切换聊天后恢复隐藏。支持 Markdown 输入快捷语法与粘贴、粗体、列表、表格、代码、公式和撤销；发送时序列化为 Markdown。点选公式可修改 LaTeX，Mermaid / LaTeX 代码块附带实时预览。桌面普通段落 Enter 发送，Shift + Enter 换行；列表、表格、代码块中 Enter 继续编辑。手机 Enter 换行；Ctrl / ⌘ + Enter 可发送。
 - 支持 `$…$`、`$$…$$`、`\(…\)`、`\[…\]`；`latex` / `tex` / `math` 代码块显示公式预览，原文可展开和复制。KaTeX 支持常见数学环境，但不是完整 TeX 编译器，不编译任意宏包、TikZ 或 LaTeX 文档排版。
-- 思考程度提供 `none / low / medium / high / extra high / max`。Extra high 对应 API 的 `xhigh`，Max（最大）原值发送 `max`，聊天、再次生成与连通性测试均可选择。**None 完全省略思考字段，由来源使用默认行为，不保证关闭模型内部推理。** 其他等级是否可用取决于具体模型；不支持时选择 None 或较低档位。Responses 使用 `reasoning: { effort }`，Anthropic Messages 使用 `output_config.effort`。上游明确拒绝 Max 参数时，回复显示“当前模型不支持 Max 思考强度，请切换其他思考程度后重试”；在模型入口调低强度后点击“重新输出”即可复用原提问重试。超时、鉴权或服务异常仍显示各自错误，不自动降级或重试调用。
+- 思考程度提供 `none / low / medium / high / extra high / max`。Extra high 对应 API 的 `xhigh`。**None 省略思考字段，由来源使用默认行为。** 其他等级是否可用取决于具体模型。Responses 使用 `reasoning.effort`，Anthropic Messages 使用 `output_config.effort`，两者原样发送 `max`。Gemini Interactions 使用 `generation_config.thinking_level`，选择 Max 会在发送前提示改选其他档位。模型拒绝思考参数后，可调低档位并点击「重新输出」。超时、鉴权或服务异常仍显示各自错误，不自动降级或重试调用。
 - Anthropic 来源选择 **Anthropic Messages**，Base URL 填 `https://api.anthropic.com/v1`（代理填写其 API 前缀），使用 `x-api-key` 与 `anthropic-version: 2023-06-01`。支持文字、图片、模型探测与连通性测试。None 省略思考配置，输出上限为 4096；其他档位发送 `thinking: { type: 'adaptive' }` 和 `output_config: { effort }`，输出上限为 16384（含思考）。这些档位要求模型支持 adaptive thinking 及相应 effort；旧模型或不支持的代理请选择 None，当前不自动降级或重试付费调用。达到输出上限会保留已生成内容并标记未完成。
 - 「模型管理与授权」拖动左侧手柄排序，鼠标、手机触控及键盘均可操作（空格选中，上下方向键移动，空格保存，Escape 取消）。顺序自动保存，首个已启用模型标记默认；普通用户按该顺序选择首个有权限的模型。新模型追加至末尾，用户已主动选择的模型优先保留。停用或无授权模型不能成为聊天实际使用的默认模型。
 - 来源中的「平台链接」可留空，用于快速打开供应商控制台 / 官网，与 Base URL 分开保存，仅管理员可见，不作为模型请求地址。

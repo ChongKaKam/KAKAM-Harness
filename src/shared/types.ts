@@ -6,11 +6,12 @@ import type {
 } from '../features/llm-production/types';
 import type { AccentColor } from './appearance';
 export type Role = 'admin' | 'user';
-export type LlmApiMode = 'responses' | 'anthropic-messages';
+export type LlmApiMode = 'responses' | 'anthropic-messages' | 'gemini-interactions';
 export type ApiMode = LlmApiMode | 'jev';
 export const apiModeLabels: Record<ApiMode, string> = {
   responses: 'Responses',
   'anthropic-messages': 'Anthropic Messages',
+  'gemini-interactions': 'Gemini Interactions',
   jev: 'Jev · 决策模型',
 };
 export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';

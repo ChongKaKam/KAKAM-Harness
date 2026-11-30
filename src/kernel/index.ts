@@ -6,6 +6,7 @@ import { Database } from './database';
 import { HttpService, HttpError } from './http';
 import { AdapterRegistry } from '../adapters/registry';
 import { AnthropicMessagesAdapter } from '../adapters/anthropic-messages';
+import { GeminiInteractionsAdapter } from '../adapters/gemini-interactions';
 import { OpenAICompatibleAdapter } from '../adapters/openai-compatible';
 export class KHKernel {
   readonly ctx = new Context();
@@ -37,6 +38,9 @@ export class KHKernel {
         ctx.effect(() => ctx.adapters.register('openai-compatible', new OpenAICompatibleAdapter()));
         ctx.effect(() =>
           ctx.adapters.register('anthropic-messages', new AnthropicMessagesAdapter()),
+        );
+        ctx.effect(() =>
+          ctx.adapters.register('gemini-interactions', new GeminiInteractionsAdapter()),
         );
       },
     });

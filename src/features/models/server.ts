@@ -62,7 +62,7 @@ const platformUrl = z
   .nullable()
   .transform((value) => value || null)
   .optional();
-const sourceProtocol = z.enum(['responses', 'anthropic-messages', 'jev']);
+const sourceProtocol = z.enum(['responses', 'anthropic-messages', 'gemini-interactions', 'jev']);
 const providerSchema = z.object({
   name: z.string().trim().min(1).max(60),
   baseUrl,
@@ -117,9 +117,9 @@ const embeddingInputs = z
   );
 function validateKind(mode: ApiMode, kind: Model['kind']) {
   if (kind === 'embedding' && mode !== 'responses')
-    throw new HttpError(400, 'Embedding 仅支持 OpenAI-compatible 来源，Anthropic / Jev 不支持');
+    throw new HttpError(400, 'Embedding 仅支持 OpenAI-compatible 来源');
   if (kind === 'image' && mode !== 'responses')
-    throw new HttpError(400, '图片生成仅支持 OpenAI-compatible 来源，Anthropic / Jev 不支持');
+    throw new HttpError(400, '图片生成仅支持 OpenAI-compatible 来源');
   if ((kind === 'jev') !== (mode === 'jev'))
     throw new HttpError(400, 'Jev 模型必须使用 Jev 来源协议');
 }
@@ -188,7 +188,8 @@ export class ModelsService extends Service {
   }
   adapter(mode: ApiMode = 'responses') {
     if (mode === 'responses') return this.ctx.adapters.get('openai-compatible');
-    if (mode === 'anthropic-messages' || mode === 'jev') return this.ctx.adapters.get(mode);
+    if (mode === 'anthropic-messages' || mode === 'gemini-interactions' || mode === 'jev')
+      return this.ctx.adapters.get(mode);
     throw new HttpError(400, '模型来源协议不受支持，请在模型设置中更新来源');
   }
   async generateImage(

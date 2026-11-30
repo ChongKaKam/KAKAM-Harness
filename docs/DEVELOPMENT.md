@@ -59,7 +59,7 @@ src/
     memory-config.ts            Memory 环境、schema / 连接池和 Monitor 元数据校验
     http.ts                     可撤销 Router registry、鉴权与 HttpError
     crypto.ts                   密码哈希、会话摘要、模型密钥加密
-  adapters/                     ModelAdapter 契约、注册表、OpenAI 兼容与 Anthropic Messages 实现
+  adapters/                     ModelAdapter 契约、注册表及各供应商协议实现
   features/<id>/
     manifest.ts                 纯数据目录声明
     server.ts                   服务 / API / 生命周期

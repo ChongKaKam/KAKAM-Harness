@@ -74,6 +74,7 @@ test('compact sources, draft discovery and per-model diagnostics fit themes and 
     await expect(dialog.locator('optgroup[label="Harness 对话"] option')).toHaveText([
       'Responses · /responses',
       'Anthropic Messages · /messages',
+      'Gemini Interactions · /interactions',
     ]);
     await expect(dialog.locator('optgroup[label="辅助决策"] option')).toHaveText([
       'Jev 决策 · /systemone',

@@ -21,6 +21,7 @@ flowchart TD
     Core --> AR[Adapter Registry]
     AR --> OA[OpenAI Compatible Adapter]
     AR --> AA[Anthropic Messages Adapter]
+    AR --> GA[Gemini Interactions Adapter]
     OA --> Provider[管理员配置的模型来源]
 ```
 
@@ -30,7 +31,7 @@ Cordis 固定在 `3.18.1` 稳定版；不依赖 `latest` 的候选版本。启�
 
 ## 装配和运行路径
 
-服务端入口 [`server/main.ts`](../src/server/main.ts) 读取配置并调用 `createApp(config)`。后者创建 Kernel，按 auth → users → models → openai-gateway → extensions → llm-production → search → chat → usage → prompts → relay → preferences → context-manager → memory 注册，再启动 Context。Kernel 先安装 Database、HttpService、AdapterRegistry 和 OpenAI 兼容、Anthropic Messages、Jev Adapter。新增 feature 需要显式导入和 `kernel.register()`，没有目录自动发现。
+服务端入口 [`server/main.ts`](../src/server/main.ts) 读取配置并调用 `createApp(config)`。后者创建 Kernel，按 auth → users → models → openai-gateway → extensions → llm-production → search → chat → usage → prompts → relay → preferences → context-manager → memory 注册，再启动 Context。Kernel 先安装 Database、HttpService、AdapterRegistry 和 OpenAI 兼容、Anthropic Messages、Gemini Interactions、Jev Adapter。新增 feature 需要显式导入和 `kernel.register()`，没有目录自动发现。
 
 浏览器 API 先经过全局 HTTP / Origin / JSON 校验，再从 Cookie 解析 `req.user`，最后进入活动 Router。开发机转发入口在自己的 Router 中独立验证 Bearer 密钥。Kernel 负责装配与启停，并不是每个业务 HTTP 请求都调用一次的分发器。`HttpService.register()` 返回移除 Router 的函数；它是路由卸载能立即生效的关键。
 

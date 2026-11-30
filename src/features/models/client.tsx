@@ -241,8 +241,8 @@ export function ModelsPage() {
           <div className="notice">
             <Radio size={17} />
             <span>
-              支持 OpenAI 兼容接口、Anthropic Messages 与 Jev 决策协议。Base URL 请包含 API
-              前缀，例如 <code>https://api.example.com/v1</code>
+              支持 Responses、Anthropic Messages、Gemini Interactions 与 Jev 决策协议。Base URL
+              请包含 API 前缀，例如 <code>https://api.example.com/v1</code>
               。OpenAI 兼容来源也支持 Embedding。探测结果需要主动加入白名单才会启用。
             </span>
           </div>
@@ -437,12 +437,17 @@ export function ModelsPage() {
                   <optgroup label="Harness 对话">
                     <option value="responses">Responses · /responses</option>
                     <option value="anthropic-messages">Anthropic Messages · /messages</option>
+                    <option value="gemini-interactions">Gemini Interactions · /interactions</option>
                   </optgroup>
                   <optgroup label="辅助决策">
                     <option value="jev">Jev 决策 · /systemone</option>
                   </optgroup>
                 </select>
               </label>
+              <p className="small muted">
+                Gemini 来源使用 <code>https://generativelanguage.googleapis.com/v1beta</code> 和
+                Google AI Studio API Key。
+              </p>
               <p className="small muted">
                 Jev 来源使用 https://api.typesafe.ai/v1，模型会自动归类为决策模型，不用于聊天回复。
               </p>

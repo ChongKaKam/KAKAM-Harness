@@ -397,15 +397,17 @@ Embedding 使用非流式可选 `embed`，结果为 `{ vectors: number[][], dime
 | `contextWindowTokens` | 总窗口，输入与预留输出共用，最小为 2。留空时跳过模型窗口预检。                             |
 | `maxOutputTokens`     | 单次生成的输出上限，最小为 1。两个字段都有值时须小于总窗口。留空时沿用来源协议的输出策略。 |
 
-普通生成和每轮工具调用使用同一份模型配置。服务端先通过 `ModelsService.authorize(user, modelId, kind)` 按 ID 复核模型状态和类型。与模型目录共用的查询同时读取账号当前的启用状态、角色和模型授权，运行期间停用账号、降级或撤权在下次调用时生效。将模型传给 `ModelsService.connection(model)` 可取得来源与限额。来源级目录探测使用来源 ID。输出上限分别映射至 Responses 的 `max_output_tokens` 和 Messages 的 `max_tokens`。上下文估算、预留空间及历史压缩见 [上下文管理](CONTEXT_MANAGER.md)。
+普通生成和每轮工具调用使用同一份模型配置。服务端先通过 `ModelsService.authorize(user, modelId, kind)` 按 ID 复核模型状态和类型。与模型目录共用的查询同时读取账号当前的启用状态、角色和模型授权，运行期间停用账号、降级或撤权在下次调用时生效。将模型传给 `ModelsService.connection(model)` 可取得来源与限额。来源级目录探测使用来源 ID。输出上限映射至 Responses 的 `max_output_tokens`、Messages 的 `max_tokens` 或 Gemini 的 `generation_config.max_output_tokens`。上下文估算、预留空间及历史压缩见 [上下文管理](CONTEXT_MANAGER.md)。
 
-在 Cordis scope 中通过 `ctx.effect(() => ctx.adapters.register(id, adapter))` 注册，当前 Kernel 注册 `openai-compatible`、`anthropic-messages` 和 `jev`。`ModelsService.adapter(apiMode)` 是唯一协议路由入口：前者处理 `responses`，`anthropic-messages` 处理原生 Messages，`jev` 处理 TypeSafe System One。来源表保留 `api_mode`，新来源默认 Responses；旧 Chat Completions 来源的迁移见下文。
+在 Cordis scope 中通过 `ctx.effect(() => ctx.adapters.register(id, adapter))` 注册。`ModelsService.adapter(apiMode)` 将 `responses` 路由到 `openai-compatible`，其他协议使用同名 Adapter，分别为 `anthropic-messages`、`gemini-interactions` 和 `jev`。来源表保留 `api_mode`，新来源默认 Responses。旧 Chat Completions 来源的迁移见下文。
+
+Gemini Interactions 通过 `x-goog-api-key` 鉴权，以分页 `GET /models` 探测，以 `POST /interactions?alt=sse` 生成。请求使用 `store: false` 并由站内构造 `input` 历史。工具续接保留模型步骤及签名，按调用 ID 添加 `function_result`。思考摘要与签名留在供应商协议数据中。用量采用 Google 累计上报，输出栏合计已上报的正文与思考 Token，总量直接使用 `total_tokens`。此模式接入 LLM 的文本、图片输入及工具调用。 [Google API 参考](https://aistudio.google.com/api-reference/interactions-api/create-interaction)
 
 升级时，平台在同一 SQLite 事务中将历史 `chat-completions` 来源转换为 `responses`，暂停并标记其中原本已启用的 LLM。管理员在「模型与接入」核对来源，可以选择支持的文本协议，测试具体模型，再手动启用。迁移保留模型 ID、授权、排序和历史用量；Embedding 和图片模型继续使用各自的专用端点。新建、编辑和草稿探测均拒绝显式传入旧文本协议。独立的 [OpenAI API 转发](#openai-api-转发) 面向外部 SDK，其 HTTP 接口独立于此处的 Harness。
 
 新增协议时同步共享 `ApiMode` / `apiModeLabels`、provider Zod、管理表单、ModelsService 映射与注册；已有协议值保持兼容。聊天、连通性测试、探测都传入来源的 apiMode，不在调用点硬编码 Adapter ID。如果未来协议需要独立于来源的 Adapter ID，再设计相应迁移。
 
-思考档位是 `none / low / medium / high / xhigh / max`；None 省略上游字段，Max 原值传递 `max`。OpenAI 两种模式分别使用 reasoning_effort / reasoning.effort；Anthropic 当前使用 adaptive thinking / output_config.effort，不支持该字段的模型使用 None。聊天提交与管理员连通性测试都校验同一档位范围。协议转换放在 Adapter 中，聊天页面只提交统一 DTO。不要把 thinking_delta 当最终回复正文，也不要为协议错误自动重复付费调用。
+思考档位是 `none / low / medium / high / xhigh / max`。None 省略上游字段。Responses 使用 `reasoning.effort`，Anthropic 使用 adaptive thinking 和 `output_config.effort`，两者原样传递 `max`。Gemini 使用 `generation_config.thinking_level`，Max 在出站前报告不支持。聊天提交与管理员连通性测试共用档位校验和请求构造。协议转换放在 Adapter 层，聊天页面只提交统一 DTO。思考增量保留在协议续接中，协议错误由用户显式重试。
 
 普通生成和工具调用在选择 Max 时检查上游 HTTP 400 / 422 的参数错误及 SSE 错误事件。HTTP 错误体最多检查 32 KiB，不持久化或返回原始错误；仅明确拒绝 effort 参数 / Max 值时生成固定安全提示，引导用户调低强度后显式重试。无关参数、鉴权、超时、过载等继续使用原有错误提示，不推断模型不支持 Max。已上报用量在流错误前交付并保留，不自动降级或追加请求。协议与错误回归见 `tests/reasoning-effort.test.ts`。
 
@@ -423,7 +425,7 @@ Embedding 使用非流式可选 `embed`，结果为 `{ vectors: number[][], dime
 - API 校验 / 权限错误使用 HTTP 错误码。诊断完成后返回 HTTP 200，客户端根据 `ok` 显示测试结果。文本连接测试要求收到可显示的正文，工具测试要求完成两轮协议。用量归入发起测试的管理员，独立于聊天，不保存测试文本。
 - 前端来源表单探测后展示列表，保存成功再打开白名单添加弹窗。输入地址、密钥或协议变化即清除过期结果；取消不能保存配置或自动添加模型。
 
-`tests/streaming-latency.test.ts` 使用受控流在结束帧发送前验证首个文字已转发，同时覆盖拆分 UTF-8 / SSE 边界；它验证本地逐片行为，不代表真实供应商延迟。集成测试覆盖草稿探测不写库、权限、两种文本协议、失败用量与思考参数。真实来源问题需要用户授权后的独立诊断，不加入付费凭据或生产数据到自动测试。
+`tests/streaming-latency.test.ts` 使用受控流在结束帧发送前验证首个文字已转发，同时覆盖拆分 UTF-8 / SSE 边界。集成测试使用本地模拟供应商覆盖草稿探测不写库、权限、失败用量与思考参数。Gemini 另有 `tests/gemini-interactions.test.ts` 覆盖签名续接、图片输入和上下文预算。
 
 ### 工作区能力的设置页
 

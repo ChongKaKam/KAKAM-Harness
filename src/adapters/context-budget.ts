@@ -10,7 +10,8 @@ export function estimateInputTokens(input: unknown): number {
       // Count native images as vision input. Base64 inside ordinary user text is still text.
       if (
         (value.type === 'input_image' && typeof value.image_url === 'string') ||
-        (value.type === 'image' && value.source?.type === 'base64')
+        (value.type === 'image' &&
+          (value.source?.type === 'base64' || typeof value.data === 'string'))
       ) {
         imageTokens += 2048;
         return '[image]';
@@ -45,6 +46,7 @@ export function estimateRequestTokens(body: Record<string, unknown>) {
   return estimateInputTokens({
     system: body.system,
     instructions: body.instructions,
+    systemInstruction: body.system_instruction,
     history: body.messages ?? body.input,
     tools: body.tools,
   });
@@ -54,7 +56,10 @@ export function estimateRequestTokens(body: Record<string, unknown>) {
 export function checkContextBudget(connection: ProviderConnection, body: Record<string, unknown>) {
   const window = connection.contextWindowTokens;
   if (!window) return;
-  const declaredOutput = body.max_output_tokens ?? body.max_tokens;
+  const declaredOutput =
+    body.max_output_tokens ??
+    body.max_tokens ??
+    (body.generation_config as { max_output_tokens?: unknown } | undefined)?.max_output_tokens;
   const budget = availableInputTokens(
     window,
     typeof declaredOutput === 'number' ? declaredOutput : connection.maxOutputTokens,

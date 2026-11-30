@@ -1,4 +1,5 @@
 import { generationRequest } from './generation-request';
+import { jsonSseFrames } from './sse';
 import { HttpError } from '../kernel/http';
 import { providerFetch, captureErrorBody } from './diagnostics';
 import { unsupportedMaxEffortMessage } from './reasoning-error';
@@ -24,47 +25,8 @@ function argumentsOf(value: string): unknown {
     throw new HttpError(502, '模型返回的工具参数不是完整 JSON');
   }
 }
-async function* frames(response: Response): AsyncIterable<Wire> {
-  if (!response.body) throw new HttpError(502, '模型服务返回空响应');
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-      if (done && buffer.trim()) buffer += '\n\n';
-      let boundary: RegExpExecArray | null;
-      while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
-        const frame = buffer.slice(0, boundary.index);
-        buffer = buffer.slice(boundary.index + boundary[0].length);
-        total += frame.length;
-        if (frame.length > 2_000_000 || total > 8_000_000)
-          throw new HttpError(502, '模型工具响应过大');
-        const data = frame
-          .split(/\r?\n/)
-          .filter((l) => l.startsWith('data:'))
-          .map((l) => l.slice(5).trimStart())
-          .join('\n');
-        if (!data) continue;
-        try {
-          yield JSON.parse(data);
-        } catch (error) {
-          if (error instanceof HttpError) throw error;
-          throw new HttpError(502, '模型流事件格式无效');
-        }
-      }
-      if (buffer.length > 2_000_000) throw new HttpError(502, '模型流事件过大');
-      if (done) return;
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
 export async function* generateToolTurn(
-  mode: LlmApiMode,
+  mode: Exclude<LlmApiMode, 'gemini-interactions'>,
   connection: ProviderConnection,
   model: string,
   messages: ProviderMessage[],
@@ -154,7 +116,7 @@ export async function* generateToolTurn(
       throw new HttpError(502, '模型回复未正常完成，已保留生成内容');
     return { type: 'turn', turn: { calls, continuation } };
   };
-  for await (const p of frames(response)) {
+  for await (const p of jsonSseFrames<Wire>(response)) {
     signal.throwIfAborted();
     if (!p || (typeof p.type !== 'string' && !p.error)) throw new HttpError(502, '模型流事件无效');
     if (!responses) {
