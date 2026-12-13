@@ -11,13 +11,15 @@ export function Login({ onLogin }: { onLogin: (user: User) => void }) {
   const [register, setRegister] = useState(false);
   const [migrate, setMigrate] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [registrationEnabled, setRegistrationEnabled] = useState<boolean>();
   useEffect(() => {
-    api<{ needsSetup: boolean }>('/auth/status')
+    api<{ needsSetup: boolean; registrationEnabled: boolean }>('/auth/status')
       .then((d) => {
         setNeedsSetup(d.needsSetup);
+        setRegistrationEnabled(d.registrationEnabled);
         if (d.needsSetup) setRegister(true);
       })
-      .catch(() => {});
+      .catch(() => setError('无法加载注册状态，请刷新后重试。已有账户可直接登录。'));
   }, []);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -132,18 +134,23 @@ export function Login({ onLogin }: { onLogin: (user: User) => void }) {
               <ArrowRight size={17} />
             </button>
           </form>
-          <button
-            type="button"
-            className="auth-switch"
-            disabled={busy}
-            onClick={() => {
-              setRegister(!register);
-              setMigrate(false);
-              setError('');
-            }}
-          >
-            {register ? '已有账户？登录' : '没有账户？立即注册'}
-          </button>
+          {registrationEnabled && (
+            <button
+              type="button"
+              className="auth-switch"
+              disabled={busy}
+              onClick={() => {
+                setRegister(!register);
+                setMigrate(false);
+                setError('');
+              }}
+            >
+              {register ? '已有账户？登录' : '没有账户？立即注册'}
+            </button>
+          )}
+          {registrationEnabled === false && !migrate && (
+            <p className="small muted">公开注册已关闭。如需账户，请联系管理员。</p>
+          )}
           {!register && !needsSetup && (
             <button
               type="button"

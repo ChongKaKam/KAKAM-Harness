@@ -1,6 +1,6 @@
 # Drift Space 开发指南
 
-本指南让新加入的开发者和模型快速理解项目、选择扩展位置并保持风格一致。内容依据当前 v0.8.0 源码；版本以 [`APP_VERSION`](../src/shared/version.ts) 和 [`package.json`](../package.json) 为准。规范变化需要与实现一起更新文档，不要求每次文档修改都发布新版本。
+本指南让新加入的开发者和模型快速理解项目、选择扩展位置并保持风格一致。内容依据当前 v0.9.0 源码；版本以 [`APP_VERSION`](../src/shared/version.ts) 和 [`package.json`](../package.json) 为准。规范变化需要与实现一起更新文档，不要求每次文档修改都发布新版本。
 
 ## 阅读地图
 
@@ -143,6 +143,8 @@ npm run dev
 | 模型协议 / 聊天生成        | 挑选相关 mock provider 的协议、usage、异常或断流用例；常规修改不调用付费 API             |
 | React / CSS / 编辑器       | 先 build，再运行受影响页面的少量 Playwright 用例；仅检查实际影响的主题、字号和设备       |
 | 准备发布                   | 核对相关测试、构建、格式与提交范围；不因发布动作本身自动运行全量套件                     |
+
+转发与中转涉及两种独立凭据。修改某个命令行入口时只运行相关用例。`python3 -m unittest discover -s tests -p test_codex_terminal_installer.py` 使用临时 HOME 和模拟模型列表。`./node_modules/.bin/tsx --test tests/relay.test.ts` 启动本地模拟站点，以子进程运行 [中转 CLI](../public/drift-relay.mjs)，覆盖标准输入、分块、到期、下载校验和权限。公共脚本放在 `public/`，新增 `.mjs` 应单独做 `node --check` 和 Prettier 检查。
 
 下面是可按需选择的命令，不是固定的逐项清单：
 

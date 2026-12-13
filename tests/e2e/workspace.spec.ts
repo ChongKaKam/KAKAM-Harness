@@ -420,14 +420,24 @@ test('conversation and prompt colors can be assigned, remapped and reset', async
   await request.patch('/api/preferences', {
     data: { ...prefs, colorPattern: 'natural', theme: 'light' },
   });
+  try {
+    await checkColorAssignment(page, info.project.name);
+  } finally {
+    // Desktop and mobile share the fixture account, including its theme.
+    expect((await request.patch('/api/preferences', { data: prefs })).ok()).toBe(true);
+  }
+});
+
+async function checkColorAssignment(page: Page, projectName: string) {
+  const request = page.request;
   const created = await request.post('/api/conversations', { data: {} });
   expect(created.ok()).toBe(true);
   const conversation = await created.json();
-  const title = `配色对话 ${info.project.name}`;
+  const title = `配色对话 ${projectName}`;
   await request.patch(`/api/conversations/${conversation.id}`, { data: { title } });
   const prompt = await (
     await request.post('/api/prompts', {
-      data: { title: `配色卡片 ${info.project.name}`, content: '整理我的学习笔记' },
+      data: { title: `配色卡片 ${projectName}`, content: '整理我的学习笔记' },
     })
   ).json();
   await page.reload();
@@ -440,13 +450,13 @@ test('conversation and prompt colors can be assigned, remapped and reset', async
   const closeMenu = page.getByRole('button', { name: '收起导航' });
   if (await closeMenu.isVisible()) await closeMenu.click();
   await nav(page, 'Skill 库');
-  const card = page.locator('.prompt-card').filter({ hasText: `配色卡片 ${info.project.name}` });
+  const card = page.locator('.prompt-card').filter({ hasText: `配色卡片 ${projectName}` });
   await card.getByRole('button', { name: /设置颜色/ }).click();
   await page.getByRole('dialog').getByRole('radio', { name: '玫瑰粉', exact: true }).click();
   await expect(
     page.getByRole('dialog').getByRole('radio', { name: '玫瑰粉', exact: true }),
   ).toBeChecked();
-  await page.screenshot({ path: `test-results/pattern-picker-${info.project.name}.png` });
+  await page.screenshot({ path: `test-results/pattern-picker-${projectName}.png` });
   await page.getByRole('button', { name: '完成', exact: true }).click();
   await nav(page, '通用设置');
   await page.getByRole('tab', { name: '柔和经典' }).click();
@@ -478,7 +488,7 @@ test('conversation and prompt colors can be assigned, remapped and reset', async
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     .toBe(true);
-});
+}
 
 test('legacy account binds an email and keeps its display name', async ({ page }, info) => {
   await page.goto('/');

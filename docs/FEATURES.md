@@ -271,6 +271,12 @@ ctx.effect(() => {
 
 `ctx.effect` 的释放负责卸载，不能只创建定时器而依赖进程退出。需要在数据库关闭前等待任务落盘时，参考 chat 注册 `ctx.kernel.onShutdown` 的方式；这是进程关闭协调，不能单独替代可选插件停用时的清理。数据库 `transaction` 是同步的，先完成外部 I/O 再在同步事务里提交关联写入。
 
+## 公开注册
+
+`GET /api/auth/status` 公开返回 `{needsSetup, registrationEnabled}`，禁止缓存。空实例始终开放首位管理员注册，旧安装未设置开关时沿用开放状态。管理员通过 `PATCH /api/admin/registration` 发送严格的 `{"enabled": false}` 或 `{"enabled": true}`，响应与状态查询相同。未登录返回 401，非管理员返回 403，非布尔值或未知字段返回 400。
+
+开关存于 SQLite `settings` 的 `auth:registration`。关闭后 `POST /api/auth/register` 在计算密码哈希前及插入用户的同步事务中都检查开关，关闭时返回 403。已有登录、绑定旧邮箱和管理员添加用户继续可用。
+
 ## 信息中转站
 
 `relay` 是可停用的工作区插件，入口为 `#/relay`，代码位于 [`src/features/relay/`](../src/features/relay/)。仅依赖 db / http，不调用模型。卡片与附件按认证账户隔离，管理员也不能读取其他账户的内容。`relay_cards` 与 `relay_attachments` 由 SQLite 追加迁移创建，附件字节存放在 `DATA_DIR/relay-attachments`，文件名使用服务器生成的 ID。
@@ -283,6 +289,14 @@ ctx.effect(() => {
 | `PATCH /api/relay/:id`        | 修改 title / content / colorSlot；至少提供一项，colorSlot 为 null 或 0–63 的整数；不接受所有者、到期或持久化字段                |
 | `POST /api/relay/:id/persist` | 必须显式传 `{ "confirmed": true }`；记录服务器确认时间并取消到期，重复确认保留首次时间                                          |
 | `DELETE /api/relay/:id`       | 删除本人卡片及所有附件，包含已持久化的附件                                                                                      |
+
+### 中转 CLI 权限
+
+在网页会话中，`GET /api/relay/cli/keys` 列出本人设备的 ID、名称、签发和最近使用时间。用 `POST /api/relay/cli/keys` 发送 `{"name":"工作笔记本"}`（1–80 字符），返回一次性展示的 `{id,token}`。服务端在 `relay_cli_keys` 中仅保存密钥摘要和元数据。`DELETE /api/relay/cli/keys/:id` 撤销本人密钥，不改变卡片或附件。
+
+[命令行工具](../README.md#命令行上传与下载) 使用独立的 `Authorization: Bearer drt_…`，只可列表、读取、创建卡片、创建及写入附件上传、下载附件。每次请求按密钥核对启用账户，身份仅用于本插件的数据范围。密钥无效、已撤销或所属用户停用返回 401。混用已登录 Cookie 与密钥，或通过密钥编辑、持久化、取消上传、删除、管理密钥时返回 403。其他插件和聊天不接受该凭据。停用中转插件移除全部中转 API。
+
+### 附件上传与下载
 
 附件 API 使用以下路径。表中的 `cardId` 和 `attachmentId` 来自服务器。
 
@@ -348,6 +362,8 @@ ctx.effect(() => {
 并发按签发管理员合计，网关与网页聊天分别计数，均读取 `MAX_CONCURRENT_CHATS`（默认 5）。达到上限返回 429。单次转发最长 10 分钟，客户端断开、停用插件或服务关闭会取消进行中的上游请求。每次出站生成各记一条 `[OpenAI Gateway] 模型名` 用量，按上游最新累计值记录，缺失字段保留 NULL。
 
 ### 转发看板指标
+
+`pool.billing` 按出站时段给出终态尝试的已记美元合计 `costUsd`（无可确认金额时为 `null`）及待核对笔数 `unreviewedCalls`，另给出当前 UTC 月预留 `reservedUsd` 与当前在途数 `pendingCalls`。`pool.organizations` 以出站时的组织 ID 分组，包含上游 Key 数、已知项目数、尝试数、待核对数和费用。缺失组织的记录单列。`pool.keys` 同时给出当前组织、项目、路由组、月度费用与各费用状态笔数。汇总口径见[本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md#费用预留和余额)。
 
 看板按完成日期（UTC）展示所选时段及逐日数据，仅计当前管理员实际发往 OpenAI、已有终态的生成请求。模型列表请求不参与统计。鉴权失败和本地并发拦截在出站前结束，上游拒绝的生成请求计入失败。每次出站调用单独计数，同一次 Codex 工具交互可能产生多次调用。
 
@@ -415,6 +431,8 @@ Gemini Interactions 通过 `x-goog-api-key` 鉴权，以分页 `GET /models` 探
 
 ## 来源探测与模型连通性测试
 
+已授权模型列表 `GET /api/models` 带来源的 `apiMode`、能力与限额。Responses 的 [GPT-6.3 Astra 预设](../README.md#内容与模型设置) 只更改表单草稿。管理员仍须保存白名单配置并按用户授权，探测和测试各走原有接口。
+
 - 已保存来源会在服务启动、添加或编辑时即时检查。周期检测使用 `nextSourceProbeDelay` 按中国时间（UTC+8）每天 08:00、10:00、12:00、14:00、16:00、18:00 调用 `ModelsService.adapter(apiMode).discover`，夜间暂停；按固定时刻调度，与服务器本地时区及重启时间无关。管理员来源页每 30 秒刷新绿 / 红状态和检查时间。该后台检查不发送聊天请求、不产生 Token 用量，也不保存模型列表；红灯表示来源的模型列表接口不可用，不能代替具体模型的生成测试。服务重启后先显示待检查 / 检查中，状态仅存进程内；更换配置时忽略旧检查的迟到结果。
 - `POST /admin/providers/discover` 接收未保存的 `{ baseUrl, apiMode, apiKey?, id? }`。编辑来源时，省略 apiKey 会沿用 id 对应的已存密钥；显式空字符串表示免鉴权。只调用 Adapter.discover，不写来源、白名单或用量。现有来源也可调用 `POST /admin/providers/:id/discover`。
 - `POST /api/admin/models/:id/test` 仅供管理员手动调用。请求体允许两个可选字段，`mode` 为 `text`（默认）或 `tools`，`reasoningEffort` 默认为 `none`。服务端使用已保存的模型、来源、协议与限额，管理员可以在模型启用前完成验收。
@@ -469,7 +487,7 @@ Search 的 Auto 判断指令按顺序要求：用户明确禁止联网时关闭�
 
 `chat.createChatFeature(config.maxConcurrentChats)` 在服务端装配时绑定每用户活动回复上限，默认 5；环境变量配置见 [README](../README.md#聊天并发与再次生成)。每对话仍只允许一个活动回复，满额返回 409；不排队，重复 requestId 仍返回原 messageId。任务释放、订阅与重启边界以 [生成任务](ARCHITECTURE.md#生成任务与浏览器订阅) 为主要说明。
 
-`POST /api/conversations/:id/messages` 的可选 `replaceLastMessageId` 指向本人对话最后一个 user 消息，需搭配新的 requestId，允许替换已完成、失败或已停止的末条 assistant。输入继续使用 modelId、reasoningEffort、content、images、skills、extensions 与 productionMode；换模型重新执行授权、图片与工具能力检查。替换保留 user ID 和旧用量，创建新 assistant ID；旧问答不进入本次模型上下文，不增加重复提问。产物模式保留原提问的值，既有产物按原保留期与权限管理；新会话工作区文档单独管理版本。
+`POST /api/conversations/:id/messages` 的可选 `replaceLastMessageId` 指向本人对话最后一个 user 消息，需搭配新的 requestId，允许替换已完成、失败或已停止的末条 assistant。输入继续使用 modelId、reasoningEffort、content、images、skills、extensions、productionMode 与可选的 [harnessMode](HARNESS.md#本轮模式)；换模型重新执行授权、图片与工具能力检查。替换保留 user ID 和旧用量，创建新 assistant ID；旧问答不进入本次模型上下文，不增加重复提问。产物模式保留原提问的值，既有产物按原保留期与权限管理；新会话工作区文档单独管理版本。
 
 ## 对话分组 API
 
@@ -510,7 +528,7 @@ Search 的 Auto 判断指令按顺序要求：用户明确禁止联网时关闭�
 
 每轮最多选择 8 个 Skill；主文档与引用片段累计最多 80000 个 UTF-16 字符。模型读工具为 `skills_read({skillId,path,offset,limit})`，单次 limit 为 1–12000，与其他聊天工具共用最多 16 次调用。单独使用 Skill 最多 8 次模型请求；交付计划可在同一调用预算内扩展请求轮数，见 [产物契约](LLM_PRODUCTION.md#接入与任务)。返回 content、totalCharacters 和 nextOffset；同样的技能/路径/offset/limit 重复读取终止本轮。首次主文档载入和工具读取均记录具体版本与范围。
 
-`ModelsService` 返回 toolCalling 布尔能力；管理员创建模型时可设置，修改时省略保留旧值。Jev 不支持此能力。旧模型默认 false，不进行付费自动探测；支持两种聊天协议的工具映射，但具体兼容供应商仍需支持对应协议。
+`ModelsService` 返回 toolCalling 布尔能力；管理员创建模型时可设置，修改时省略保留旧值。Jev 不支持此能力。旧模型默认 false，不进行付费自动探测；支持 Responses、Anthropic Messages 和 Gemini Interactions 的工具映射，但具体兼容供应商仍需支持对应协议。
 
 Adapter 的 generate 保持文本/用量接口；可选 generateTurn 接受 tools 和本轮 steps，返回 text、usage 以及最终 turn（calls＋不透明 continuation）。只在完整协议结束后执行工具，不执行半截 JSON。Responses 推理项和 Anthropic 签名块必须原样续传，不发送到浏览器。协议依据：[OpenAI Function calling](https://developers.openai.com/api/docs/guides/function-calling)、[Responses 状态](https://developers.openai.com/api/docs/guides/migrate-to-responses)、[Anthropic 工具结果](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)。
 
@@ -545,9 +563,11 @@ Hand-off 使用 `registerUtility` 托管的显式辅助调用，不加入聊天 
 
 ## 产物与聊天工具注册
 
+规划与审阅由服务端设置 `readOnly`。只读模式只允许 provider 在 `readOnlyTools` 中显式声明且本轮 `tools()` 实际返回的工具。生成声明与执行时都核对权限，跳过交付要求和默认写入指令。Skill 文档读取仍走本轮会话及版本限制。[模式与补充处理](HARNESS.md#本轮模式)
+
 `llm-production` 为 Core，服务端和客户端仍显式双注册。`ctx.extensions.registerConversationTools(provider)` 注册受控异步工具，并通过 disposer 撤销；统一派发不依赖某个可选插件。工具参数、服务 / API、空间及保留规则见 [产物契约](LLM_PRODUCTION.md)。`ModelAdapter.generateImage` 为可选非流式接口，使用 `ModelsService.generateImage` 授权、实际用量和格式校验。Web 预览通过同一 owner / 过期校验的私有 `/content` API 获取字节，媒体类型受控，不作为公开静态文件或模型执行入口；范围见[Web 预览](LLM_PRODUCTION.md#web-预览)。
 
-`conversationTools(user, request, requireDelivery = false)` 接收原始当前提问和用户选择的强制策略；provider 可选 `requirement(user, request, requireDelivery?)` 预检，`requirements(scope)` 声明动态交付要求，`tools(user, scope?)` 按当前计划决定工具可用性。selection 提供 toolsFor(scope) 和 pending(scope)，Chat 每轮刷新工具并在结束前验证真实交付。要求包含 toolName、instructions、failureMessage、satisfied(scope) 与可选 stopOnFailure / maxRounds；扩轮最多 16，调用总数仍为 16。作用域及 requireDelivery 由服务器绑定，完成策略由 provider 声明，Chat 不硬编码业务工具。`generateTurn` 的 effort 后新增可选 `{ requireTool?: boolean }`，兼容现有调用；Adapter 按协议映射，当前 OpenAI-compatible 发 required，Anthropic 由交付指令和完成校验约束。明确触发、计划与协议限制集中在 [产物契约](LLM_PRODUCTION.md#触发与交付校验)。
+`conversationTools(user, request, requireDelivery = false, readOnly = false)` 接收原始当前提问和用户选择的强制策略；provider 可选 `requirement(user, request, requireDelivery?)` 预检，`requirements(scope)` 声明动态交付要求，`tools(user, scope?)` 按当前计划决定工具可用性。selection 提供 toolsFor(scope) 和 pending(scope)，Chat 每轮刷新工具并在结束前验证真实交付。要求包含 toolName、instructions、failureMessage、satisfied(scope) 与可选 stopOnFailure / maxRounds；扩轮最多 16，调用总数仍为 16。作用域及 requireDelivery 由服务器绑定，完成策略由 provider 声明，Chat 不硬编码业务工具。`generateTurn` 的 effort 后新增可选 `{ requireTool?: boolean }`，兼容现有调用；Adapter 按协议映射，当前 OpenAI-compatible 发 required，Anthropic 由交付指令和完成校验约束。明确触发、计划与协议限制集中在 [产物契约](LLM_PRODUCTION.md#触发与交付校验)。
 
 ClientFeature 可提供 `settingsComponent` 与 `topbarComponent`：前者在设置容器呈现同一能力的设置，后者仅在当前 feature 页面贡献顶栏操作。Shell 不硬编码产物导航；聊天的 topbarComponent 使用产物组件，侧栏统一管理由产物 feature 的 workspace 注册提供。交互见 [UI 指南](UI_GUIDE.md#产物空间)。
 

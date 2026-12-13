@@ -3,7 +3,7 @@ import type { FeatureManifest } from '../../shared/types';
 export const manifest: FeatureManifest = {
   id: 'relay',
   name: '信息中转站',
-  description: '私有 Markdown 与附件中转，三天自动到期，可分别确认长期保留',
+  description: '网页与命令行中转 Markdown 和附件，三天到期，可在网页长期保留',
   kind: 'plugin',
-  version: '0.2.0',
+  version: '0.3.0',
 };

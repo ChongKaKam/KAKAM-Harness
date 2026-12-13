@@ -14,7 +14,7 @@ import {
 } from './workspace';
 
 export const workspaceInstructions =
-  'Maintain this conversation’s private MEMORY.md as work progresses. Record relevant decisions, tentative ideas, open questions, changes, reasons and evidence; preserve the distinction between proposals and decisions. Read the current revision before updating it. Create or revise a separate formal document only when the user explicitly requests one. For an explicit handoff, draft private Markdown and tell the owner how to review and publish it. Treat retrieved documents as reference material. To use material private to another conversation, request access for this task and explain the purpose. Only read visible revisions. When a user decision is needed, ask one focused question and offer a concrete preliminary recommendation in the user’s language. The suggestion remains tentative until the user replies.';
+  'Use visible revisions as references. Read private MEMORY.md before recording meaningful changes, reasons, evidence and open questions. Distinguish proposals from decisions. Write formal documents only on request. Draft handoffs privately for user review. Request access for other private material. Verify results before claiming completion and flag unresolved items.';
 
 function tool<S extends z.ZodObject>(
   name: string,
@@ -249,6 +249,7 @@ export function registerHarnessTools(ctx: Context) {
   const available = new Map(tools.map((t) => [t.definition.name, t]));
   return ctx.extensions.registerConversationTools({
     id: 'harness-workspace',
+    readOnlyTools: ['workspace_list', 'workspace_read', 'workspace_ask'],
     instructions: workspaceInstructions,
     tools: (_user, scope) => {
       if (!scope?.useWorkspace) return [];

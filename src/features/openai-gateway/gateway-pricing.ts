@@ -22,23 +22,23 @@ type Rule = z.output<typeof rule>;
 type Rates = Pick<Rule, 'input' | 'cached' | 'output' | 'write30m' | 'write12h'>;
 
 // Standard USD per million text tokens. Source and snapshot date are published with the settings.
-const snapshot = Date.UTC(2026, 10, 29);
 const builtin: GatewayPrice[] = [];
 function modelRates(
   model: string,
   input: number,
   cached: number,
   output: number,
-  options: { long?: boolean; writes?: boolean; fast?: boolean } = {},
+  options: { long?: boolean; writes?: boolean; fast?: boolean; snapshot?: string } = {},
 ) {
+  const snapshot = options.snapshot ?? '2026-11-29';
   for (const tier of (options.fast ? ['default', 'priority'] : ['default']) as GatewayTier[]) {
     for (const thresholdTokens of options.long ? [0, 272001] : [0]) {
       const scale = tier === 'priority' ? 2 : 1;
       const inputScale = scale * (thresholdTokens ? 2 : 1);
       builtin.push({
-        id: ['2026-11-29', model, tier, thresholdTokens].join('/'),
+        id: [snapshot, model, tier, thresholdTokens].join('/'),
         source: 'builtin',
-        effectiveAt: snapshot,
+        effectiveAt: Date.parse(snapshot),
         model,
         tier,
         thresholdTokens,
@@ -52,6 +52,7 @@ function modelRates(
   }
 }
 const modern = { long: true, writes: true, fast: true };
+modelRates('gpt-6.3-astra', 8, 0.4, 40, { ...modern, snapshot: '2026-12-13' });
 modelRates('gpt-6.2-astra', 8, 0.4, 40, modern);
 modelRates('gpt-6.2-sol', 2, 0.1, 10, modern);
 modelRates('gpt-6-astra', 10, 1, 50, modern);
@@ -189,6 +190,33 @@ export interface GatewayCostDetails {
   webSearchCalls?: number;
 }
 
+// OpenAI can report just the total writes. A single lifetime is unambiguous
+// unless a breakpoint overrides it. Never infer how a mixed prefix was billed.
+function cacheWrites(body: Body, d: GatewayCostDetails, total: number) {
+  if (count(d.writes30m) || count(d.writes12h)) {
+    const short = d.writes30m ?? total - d.writes12h!;
+    const long = d.writes12h ?? total - short;
+    if (count(short) && count(long) && short + long === total) return { short, long };
+    return;
+  }
+  const options = body.prompt_cache_options as { ttl?: unknown; mode?: unknown } | undefined;
+  const ttl = options?.ttl ?? '30m';
+  if (options?.mode != null && options.mode !== 'implicit' && options.mode !== 'explicit') return;
+  const lifetimes = new Set(options?.mode === 'explicit' ? [] : [ttl]);
+  if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (!Array.isArray(item?.content)) continue;
+      for (const part of item.content) {
+        const breakpoint = part?.prompt_cache_breakpoint;
+        if (breakpoint) lifetimes.add(breakpoint.ttl ?? ttl);
+      }
+    }
+  }
+  if (lifetimes.size !== 1) return;
+  if (lifetimes.has('12h')) return { short: 0, long: total };
+  if (lifetimes.has('30m')) return { short: total, long: 0 };
+}
+
 export function readGatewayCost(
   db: Database,
   userId: string,
@@ -234,23 +262,27 @@ export function readGatewayCost(
     count(d.writes30m) && count(d.writes12h) ? d.writes30m + d.writes12h : null;
   const writes =
     d.writeTotal ?? reportedWrites ?? (p.write30m === null && p.write12h === null ? 0 : null);
-  if (d.input === 0 && !d.cached && !writes) add(0, p.input);
+  const conflictingWrites =
+    writes !== null &&
+    ((reportedWrites !== null && reportedWrites !== writes) ||
+      (d.writes30m ?? 0) > writes ||
+      (d.writes12h ?? 0) > writes);
+  if (conflictingWrites) complete = false;
+  else if (d.input === 0 && !d.cached && !writes) add(0, p.input);
   else if (
     count(d.input) &&
     count(d.cached) &&
     d.cached <= d.input &&
-    (writes === null ||
-      (count(writes) &&
-        writes + d.cached <= d.input &&
-        (reportedWrites === null || reportedWrites === writes)))
+    (writes === null || (count(writes) && writes + d.cached <= d.input))
   ) {
     add(d.cached, p.cached);
     if (writes === null) complete = false;
     else {
       add(d.input - d.cached - writes, p.input);
       if (writes > 0) {
-        add(d.writes30m, p.write30m);
-        add(d.writes12h, p.write12h);
+        const split = cacheWrites(body, d, writes);
+        add(split?.short, p.write30m);
+        add(split?.long, p.write12h);
       }
     }
   } else complete = false;

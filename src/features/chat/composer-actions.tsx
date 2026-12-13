@@ -12,6 +12,7 @@ import { ExtensionOptions, type useExtensions } from '../extensions/chat-control
 import { ProductionModeControl } from '../llm-production/composer-control';
 import type { ProductionMode } from '../llm-production/types';
 import { SkillPicker, type useChatSkills } from '../skills/chat-controls';
+import type { HarnessMode } from '../../shared/types';
 
 export function ComposerActions({
   disabled,
@@ -22,6 +23,8 @@ export function ComposerActions({
   skillsEnabled,
   productionEnabled,
   productionMode,
+  harnessMode,
+  onHarnessMode,
   onProductionMode,
   formatting,
   onFormatting,
@@ -35,6 +38,8 @@ export function ComposerActions({
   skillsEnabled: boolean;
   productionEnabled: boolean;
   productionMode: ProductionMode;
+  harnessMode: HarnessMode;
+  onHarnessMode(value: HarnessMode): void;
   onProductionMode(mode: ProductionMode): void;
   formatting: boolean;
   onFormatting(value: boolean): void;
@@ -46,8 +51,10 @@ export function ComposerActions({
   const [open, setOpen] = useState(false);
   const [picker, setPicker] = useState(false);
   const active = extensions.capabilities.filter((item) => extensions.modes[item.id] === 'on');
-  const required = productionEnabled && productionMode === 'required';
+  const readOnly = harnessMode !== 'execute';
+  const required = !readOnly && productionEnabled && productionMode === 'required';
   const summary = [
+    ...(readOnly ? [harnessMode === 'plan' ? '只读规划' : '只读审阅'] : []),
     ...(required ? ['必须产物'] : []),
     ...(active.length > 1 ? [`${active.length} 项拓展`] : active.map((item) => item.name)),
   ].join(' · ');
@@ -107,7 +114,7 @@ export function ComposerActions({
     };
   }, [open]);
   return (
-    <div className="chat-composer-actions">
+    <div className="chat-composer-actions" data-read-only={readOnly && !disabled}>
       <button
         ref={trigger}
         type="button"
@@ -205,16 +212,37 @@ export function ComposerActions({
             />
           </label>
         </section>
-        {productionEnabled && (
-          <section className="chat-composer-menu-section">
+        <section className="chat-composer-menu-section">
+          <div className="llm-production-composer-control">
+            <label htmlFor={id + '-mode'}>本轮模式</label>
+            <select
+              id={id + '-mode'}
+              value={harnessMode}
+              disabled={disabled}
+              onChange={(event) => onHarnessMode(event.target.value as HarnessMode)}
+            >
+              <option value="execute">正常对话</option>
+              <option value="plan">只读规划</option>
+              <option value="review">只读审阅</option>
+            </select>
+            {readOnly && (
+              <span className="llm-production-composer-description">
+                {harnessMode === 'plan'
+                  ? '先列步骤、风险和验证方法。'
+                  : '按影响列出问题、证据和建议。'}
+                本轮不写工作区、不申请授权、不生成文件。
+              </span>
+            )}
+          </div>
+          {productionEnabled && !readOnly && (
             <ProductionModeControl
               mode={productionMode}
               onChange={onProductionMode}
               disabled={disabled}
               toolCalling={toolCalling}
             />
-          </section>
-        )}
+          )}
+        </section>
         <section className="chat-composer-menu-section">
           <h3>拓展能力</h3>
           <ExtensionOptions controls={extensions} disabled={disabled} />

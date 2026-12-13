@@ -29,6 +29,9 @@ export interface GatewayDashboard {
 export interface PoolKeyReport {
   id: string;
   name: string;
+  organization: string;
+  project: string;
+  routeGroup: string;
   status: string;
   calls: number;
   succeeded: number;
@@ -49,6 +52,9 @@ export interface PoolKeyReport {
   manualCalls: number;
   pricedCalls: number;
   partialCalls: number;
+  unknownCalls: number;
+  rejectedCalls: number;
+  monthCostUsd: number | null;
   budgetUsd: number | null;
   remainingBudgetUsd: number | null;
   reservedUsd: number;
@@ -90,6 +96,20 @@ export interface PoolReason {
 export interface GatewayPoolReport {
   granularity?: 'day' | 'hour';
   keys: PoolKeyReport[];
+  billing: {
+    costUsd: number | null;
+    unreviewedCalls: number;
+    reservedUsd: number;
+    pendingCalls: number;
+  };
+  organizations: {
+    organization: string;
+    keys: number;
+    projects: number;
+    calls: number;
+    unreviewedCalls: number;
+    costUsd: number | null;
+  }[];
   logicalRequests: number;
   logicalSucceeded: number;
   failovers: number;

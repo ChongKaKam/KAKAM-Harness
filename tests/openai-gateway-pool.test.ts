@@ -877,3 +877,128 @@ test('a null encrypted_content field can start a thread in a multi-project pool'
   assert.equal(attempts(deviceId).length, 1);
   assert.deepEqual((await calls.at(-1)!.json()).input, input);
 });
+
+for (const version of ['6.2', '6.3']) {
+  test(
+    'Astra ' + version + ' settles two keys against one organization with unsplit cache writes',
+    async () => {
+      const organization = 'org-astra-' + version.replace('.', '');
+      const config = { organization, monthlyBudgetUsd: 1 };
+      const { generate, keys, deviceId } = await fixture(config, config);
+      const astra = 'gpt-' + version + '-astra';
+      assert.equal(
+        (await request(admin + '/balances', { cookie }, { organization, balanceUsd: 2 }, 'PUT'))
+          .status,
+        200,
+      );
+      respond = () =>
+        Response.json({
+          status: 'completed',
+          model: astra,
+          usage: { ...usage, input_tokens_details: { cached_tokens: 40, cache_write_tokens: 40 } },
+        });
+      for (const ttl of ['30m', '12h']) {
+        assert.equal(
+          (await generate({}, { ...body, model: astra, prompt_cache_options: { ttl } })).status,
+          200,
+        );
+      }
+      const rows = attempts(deviceId);
+      assert.deepEqual(
+        rows.map((r) => [r.cost_state, r.cost_micros, r.reserved_micros]),
+        [
+          ['estimated', 976, 0],
+          ['estimated', 1376, 0],
+        ],
+      );
+      assert.equal(new Set(rows.map((r) => r.upstream_id)).size, 2);
+      const { pool } = await (await request(admin + '/dashboard', { cookie })).json();
+      const balance = pool.balances.find(
+        (v: { organization: string }) => v.organization === organization,
+      );
+      assert.equal(balance.estimatedRemainingUsd, 1.997648);
+      assert.equal(balance.unknownCalls, 0);
+      for (const key of keys) {
+        const item = pool.keys.find((v: { id: string }) => v.id === key.id);
+        assert.equal(
+          item.remainingBudgetUsd,
+          (1e6 - rows.find((r) => r.upstream_id === key.id)!.cost_micros!) / 1e6,
+        );
+      }
+    },
+  );
+}
+
+test('organization load survives disabling a used key while its sibling stays eligible', async () => {
+  const org = 'org-heavy';
+  const { keys, generate, deviceId } = await fixture(
+    { organization: org, enabled: false },
+    { organization: org, weight: 3 },
+    { organization: 'org-fresh' },
+  );
+  app.kernel.ctx.db.run(
+    `INSERT INTO openai_gateway_attempts(id,request_id,attempt_no,user_id,device_id,upstream_id,
+    organization,project,model,endpoint,started_at,status,cost_micros,cost_state)
+    VALUES(?,?,1,?,?,?,?,'','model','responses',?,'complete',900000,'estimated')`,
+    randomUUID(),
+    randomUUID(),
+    owner,
+    'old-device',
+    keys[0].id,
+    org,
+    Date.now(),
+  );
+  respond = completed;
+  assert.equal((await generate()).status, 200);
+  assert.equal(attempts(deviceId)[0].upstream_id, keys[2].id);
+});
+
+test('a reassigned key keeps its own budget and cannot move an existing organization charge', async () => {
+  const org = 'org-before-change';
+  const { keys, generate, deviceId } = await fixture(
+    { organization: org, monthlyBudgetUsd: 1 },
+    { organization: org },
+    { organization: 'org-third' },
+  );
+  const db = app.kernel.ctx.db;
+  for (const [index, organization, cost] of [
+    [0, org, 900000],
+    [2, 'org-third', 100000],
+  ] as const) {
+    db.run(
+      `INSERT INTO openai_gateway_attempts(id,request_id,attempt_no,user_id,device_id,upstream_id,
+      organization,project,model,endpoint,started_at,status,cost_micros,cost_state)
+      VALUES(?,?,1,?,?,?,?,'','model','responses',?,'complete',?,'estimated')`,
+      randomUUID(),
+      randomUUID(),
+      owner,
+      'old-device',
+      keys[index].id,
+      organization,
+      Date.now(),
+      cost,
+    );
+  }
+  assert.equal(
+    (
+      await request(
+        admin + '/upstreams/' + keys[0].id,
+        { cookie },
+        { organization: 'org-after-change' },
+        'PATCH',
+      )
+    ).status,
+    200,
+  );
+  respond = completed;
+  assert.equal((await generate()).status, 200);
+  const row = attempts(deviceId)[0];
+  assert.equal(row.upstream_id, keys[0].id);
+  const { pool } = await (await request(admin + '/dashboard', { cookie })).json();
+  const changed = pool.keys.find((k: { id: string }) => k.id === keys[0].id);
+  assert.equal(changed.remainingBudgetUsd, (100000 - row.cost_micros!) / 1e6);
+  const spend = (name: string) =>
+    pool.organizations.find((o: { organization: string }) => o.organization === name).costUsd;
+  assert.equal(spend(org), 0.9);
+  assert.equal(spend('org-after-change'), row.cost_micros! / 1e6);
+});

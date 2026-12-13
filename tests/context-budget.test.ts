@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AnthropicMessagesAdapter } from '../src/adapters/anthropic-messages';
-import { checkContextBudget } from '../src/adapters/context-budget';
+import { availableInputTokens, checkContextBudget } from '../src/adapters/context-budget';
 import { generationRequest } from '../src/adapters/generation-request';
 import { OpenAICompatibleAdapter } from '../src/adapters/openai-compatible';
 import type {
@@ -23,6 +23,25 @@ const schema = { type: 'object', properties: {}, required: [], additionalPropert
 const tool = { name: 'read_note', description: 'Read the note', parameters: schema };
 const signal = new AbortController().signal;
 const overBudget = { status: 413 };
+
+test('Astra 6.3 input ceiling also applies with a smaller configured output reserve', () => {
+  const id = 'gpt-6.3-astra';
+  assert.equal(availableInputTokens(1_050_000, 4096, id), 922_000);
+  assert.equal(availableInputTokens(64_000, 4096, id), 59904);
+  assert.equal(availableInputTokens(1_050_000, 4096, 'custom'), 1_045_904);
+  const large = [{ role: 'user' as const, content: 'a'.repeat(2_800_000) }];
+  const endpoint = {
+    ...connection,
+    apiMode: 'responses' as const,
+    contextWindowTokens: 1_050_000,
+    maxOutputTokens: 4096,
+  };
+  assert.throws(() => generationRequest('responses', endpoint, id, large, 'max'), overBudget);
+  const request = generationRequest('responses', endpoint, id, userText, 'max');
+  assert.deepEqual(request.reasoning, { effort: 'max' });
+  assert.equal(request.max_output_tokens, 4096);
+  assert.equal(request.service_tier, undefined);
+});
 
 async function drain(events: AsyncIterable<unknown>) {
   for await (const _event of events) {

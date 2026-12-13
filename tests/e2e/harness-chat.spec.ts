@@ -80,6 +80,84 @@ test('clarification saves a tentative suggestion and waits for an editable user 
   }
 });
 
+test('planning is read-only for one turn, survives regeneration and hands off via an editable draft', async ({
+  page,
+}, info) => {
+  await useFixtureSession(page);
+  const { request } = page;
+  const provider = await (
+    await request.post('/api/admin/providers', {
+      data: {
+        name: 'Modes ' + info.project.name,
+        apiMode: 'responses',
+        baseUrl: 'http://127.0.0.1:3211/v1',
+      },
+    })
+  ).json();
+  try {
+    const model = await (
+      await request.post('/api/admin/models', {
+        data: {
+          providerId: provider.id,
+          name: 'harness-clarification',
+          label: 'GPT-6.3 Astra · 规划测试',
+          toolCalling: true,
+        },
+      })
+    ).json();
+    const chat = await (await request.post('/api/conversations', { data: {} })).json();
+    const snapshot = async (): Promise<Message[]> =>
+      (await (await request.get('/api/conversations/' + chat.id)).json()).messages;
+    await page.addInitScript((id) => localStorage.setItem('kh:model', id), model.id);
+    await page.goto('/#/chat/' + chat.id);
+    const actions = page.getByRole('button', { name: '添加内容和工具' });
+    const mode = page.getByRole('combobox', { name: '本轮模式' });
+    const editor = page.getByRole('textbox', { name: '消息', exact: true });
+    const send = page.getByRole('button', { name: '发送消息', exact: true });
+    await actions.click();
+    await mode.selectOption('plan');
+    await expect(page.getByRole('combobox', { name: '产物输出' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    const chip = page.locator('.chat-composer-chip > span');
+    await expect(chip).toHaveText('只读规划');
+    expect(await chip.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await editor.fill('核对项目计划');
+    await send.click();
+    const handoff = page.getByRole('button', { name: '起草执行请求' });
+    await expect(handoff).toBeVisible();
+    const [question, first] = await snapshot();
+    expect(first.harnessRun?.mode).toBe('plan');
+    await page.reload();
+    await expect(page.locator('details.harness-progress summary')).toContainText('只读规划');
+    await page.getByRole('button', { name: '再次生成', exact: true }).click();
+    await page.getByRole('button', { name: '开始生成' }).click();
+    await expect.poll(async () => (await snapshot()).at(-1)?.id).not.toBe(first.id);
+    await expect(handoff).toBeEnabled();
+    expect((await snapshot()).at(-1)?.harnessRun?.mode).toBe('plan');
+    await editor.fill('保留我的草稿');
+    await expect(handoff).toBeDisabled();
+    await editor.clear();
+    await handoff.click();
+    await expect(editor).toContainText('请按上面的计划执行');
+    expect((await snapshot()).map((m) => m.role)).toEqual(['user', 'assistant']);
+    expect((await snapshot())[0].id).toBe(question.id);
+    await actions.click();
+    await expect(mode).toHaveValue('execute');
+    await mode.selectOption('review');
+    await page.keyboard.press('Escape');
+    await expect(chip).toHaveText('只读审阅');
+    expect(await chip.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await editor.fill('检查计划可能遗漏的事项');
+    await send.click();
+    await expect(page.locator('details.harness-progress summary').last()).toContainText('只读审阅');
+    await expect.poll(async () => (await snapshot()).at(-1)?.status).toBe('complete');
+    await actions.click();
+    await expect(mode).toHaveValue('execute');
+  } finally {
+    await request.delete('/api/admin/providers/' + provider.id);
+  }
+});
+
 test('workspace publishes reviewed handoff and file versions, and personal preferences require admission', async ({
   page,
 }, info) => {
@@ -195,6 +273,20 @@ test('one real progress row restores steering receipt and application from snaps
   await expect(details.locator('summary')).toContainText('补充已应用');
   await details.locator('summary').click();
   await expect(details.getByText('补充查询签订日期', { exact: false })).toBeVisible();
+  run.steering[0].applied = false;
+  run.mode = 'review';
+  run.phase = 'cancelled';
+  answer.status = 'cancelled';
+  await page.reload();
+  await expect(details.locator('summary')).toContainText('有未应用的补充');
+  await details.locator('summary').click();
+  const restore = details.getByRole('button', { name: '放回输入框' });
+  await editor.fill('已有草稿');
+  await restore.click();
+  await restore.click();
+  await expect(editor).toHaveText(/已有草稿\s*补充查询签订日期$/);
+  await expect(page.getByRole('button', { name: '只读审阅' })).toBeVisible();
+  expect(steerPosts).toBe(1);
   harness = false;
   answer.status = 'complete';
   answer.content = '旧对话已保存';

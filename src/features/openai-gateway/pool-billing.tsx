@@ -7,7 +7,7 @@ import { usd } from './pool-format';
 import { poolAdminPath as base, fieldText as text, optionalNumber, EditDialog } from './pool-form';
 import './report-table.css';
 
-const tiers = { default: '标准', priority: 'Priority', flex: 'Flex' };
+const tiers = { default: '标准', priority: 'Fast（Priority）', flex: 'Flex' };
 
 export function PriceSettings() {
   const [open, setOpen] = useState(false);
@@ -68,6 +68,8 @@ function PriceList() {
                   '最低输入 Token',
                   '普通输入',
                   '缓存读取',
+                  '写入 30 分钟',
+                  '写入 12 小时',
                   '输出',
                   '来源',
                   '生效时间',
@@ -88,6 +90,8 @@ function PriceList() {
                   <td>{row.thresholdTokens.toLocaleString()}</td>
                   <td>{usd(row.input)}</td>
                   <td>{usd(row.cached)}</td>
+                  <td>{usd(row.write30m)}</td>
+                  <td>{usd(row.write12h)}</td>
                   <td>{usd(row.output)}</td>
                   <td>{row.source === 'builtin' ? '内置' : '本地'}</td>
                   <td>{new Date(row.effectiveAt).toLocaleString()}</td>

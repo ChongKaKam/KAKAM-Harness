@@ -256,6 +256,18 @@ test('pool report separates failover attempts, cache samples, UTC periods and cu
   const pool = (await read(owner.cookie, '?from=' + day + '&until=' + day)).pool!;
   assert.equal(pool.logicalRequests, 2);
   assert.equal(pool.logicalSucceeded, 1);
+  assert.deepEqual(pool.organizations, [
+    { organization: 'org', keys: 2, projects: 1, calls: 3, unreviewedCalls: 1, costUsd: 0.15 },
+  ]);
+  assert.deepEqual(pool.billing, {
+    costUsd: 0.15,
+    unreviewedCalls: 1,
+    reservedUsd: 0.1,
+    pendingCalls: 0,
+  });
+  assert.equal(pool.keys.find((k) => k.id === first)!.rejectedCalls, 1);
+  assert.equal(pool.keys.find((k) => k.id === second)!.unknownCalls, 1);
+  assert.equal(pool.keys.find((k) => k.id === second)!.monthCostUsd, 0.15);
   assert.equal(pool.failovers, 1);
   assert.deepEqual(pool.reasons, [{ id: first, reason: 'insufficient_quota', calls: 1 }]);
   const a = pool.keys.find((k) => k.id === first)!,
@@ -296,6 +308,47 @@ test('pool report separates failover attempts, cache samples, UTC periods and cu
   const older = (await read(owner.cookie, '?days=1')).pool!;
   assert.equal(older.balances[0].stale, true);
   assert.equal(older.balances[0].pauseWhenStale, true);
+});
+
+test('Astra prices distinguish Fast, long context, explicit write lifetimes and ambiguous usage', async () => {
+  const { readGatewayCost } = await import('../src/features/openai-gateway/gateway-pricing');
+  const db = app.kernel.ctx.db,
+    when = Date.UTC(2026, 11, 14);
+  const body = { model: 'gpt-6.3-astra-2026-12-10' };
+  const usage = { input: 272000, output: 100, cached: 400, writeTotal: 600 };
+  const cost = (overrides = {}, details = {}) =>
+    readGatewayCost(db, owner.id, { ...body, ...overrides }, { ...usage, ...details }, when);
+  const base = 271000 * 8 + 400 * 0.4 + 600 * 10 + 100 * 40;
+  assert.equal(cost().costMicros, base);
+  assert.equal(cost().complete, true);
+  assert.equal(cost({ service_tier: 'fast' }).costMicros, 2 * base);
+  assert.equal(cost({ service_tier: 'fast' }, { tier: 'default' }).costMicros, base);
+  assert.equal(
+    cost({ service_tier: 'priority' }, { input: 272001 }).costMicros,
+    2 * (271001 * 16 + 400 * 0.8 + 600 * 20 + 100 * 60),
+  );
+  assert.equal(cost({ service_tier: 'flex' }).complete, false);
+  assert.equal(cost({}, { writeTotal: null }).complete, false);
+  assert.equal(cost({}, { writes30m: 400, writes12h: 500 }).complete, false);
+  const mixed = {
+    input: [
+      {
+        role: 'user',
+        content: [{ type: 'input_text', text: 'hello', prompt_cache_breakpoint: { ttl: '12h' } }],
+      },
+    ],
+  };
+  assert.equal(cost(mixed).complete, false);
+  assert.equal(cost(mixed).costMicros, base - 600 * 10);
+  assert.equal(
+    cost({ ...mixed, prompt_cache_options: { mode: 'explicit' } }).costMicros,
+    base + 600 * 10,
+  );
+  assert.equal(cost({}, { writeTotal: 0, writes30m: 2 }).complete, false);
+  assert.equal(cost(mixed, { writes12h: 200 }).costMicros, base + 200 * 10);
+  assert.equal(cost(mixed, { writes12h: 200, writes30m: 400, writeTotal: null }).complete, true);
+  assert.equal(cost(mixed, { writeTotal: 0 }).complete, true);
+  assert.equal(cost({ prompt_cache_options: { ttl: '12h' } }).costMicros, base + 600 * 10);
 });
 
 test('price settings are scoped per administrator and the rate at dispatch survives a later edit', async () => {

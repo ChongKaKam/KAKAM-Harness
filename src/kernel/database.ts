@@ -403,6 +403,15 @@ export class Database extends Service {
       ON production_artifacts(user_id,message_id,delivery_item_id) WHERE delivery_item_id IS NOT NULL;
     `);
     this.connection.exec(`
+      CREATE TABLE IF NOT EXISTS relay_cli_keys (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_relay_cli_owner ON relay_cli_keys(user_id,created_at);
       CREATE TABLE IF NOT EXISTS relay_cards (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

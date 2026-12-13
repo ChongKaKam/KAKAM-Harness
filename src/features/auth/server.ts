@@ -4,7 +4,7 @@ import { rateLimit } from 'express-rate-limit';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { checkPassword, digest, hashPassword } from '../../kernel/crypto';
-import { HttpError, requireUser } from '../../kernel/http';
+import { HttpError, requireAdmin, requireUser } from '../../kernel/http';
 import type { Config } from '../../server/config';
 import type { User } from '../../shared/types';
 import { manifest } from './manifest';
@@ -73,13 +73,38 @@ export function authFeature(config: Config) {
           });
           res.json({ user: publicUser(user) });
         }
+        const registrationKey = 'auth:registration';
+        function registrationStatus() {
+          const needsSetup = !ctx.db.get('SELECT id FROM users LIMIT 1');
+          const setting = ctx.db.get<{ value: string }>(
+            'SELECT value FROM settings WHERE key=?',
+            registrationKey,
+          );
+          return {
+            needsSetup,
+            registrationEnabled: needsSetup || !setting || setting.value === 'true',
+          };
+        }
+        function requireRegistration() {
+          const status = registrationStatus();
+          if (!status.registrationEnabled)
+            throw new HttpError(403, '管理员已关闭公开注册，请联系管理员添加账户');
+          return status;
+        }
         router.get('/auth/status', (_req, res) => {
-          res.json({
-            needsSetup: !ctx.db.get('SELECT id FROM users LIMIT 1'),
-            registrationEnabled: true,
-          });
+          res.set('Cache-Control', 'no-store').json(registrationStatus());
+        });
+        router.patch('/admin/registration', requireAdmin, (req, res) => {
+          const { enabled } = z.strictObject({ enabled: z.boolean() }).parse(req.body);
+          ctx.db.run(
+            'INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            registrationKey,
+            String(enabled),
+          );
+          res.json(registrationStatus());
         });
         router.post('/auth/register', limiter, async (req, res) => {
+          requireRegistration();
           const input = z
             .object({
               email: emailSchema,
@@ -89,10 +114,12 @@ export function authFeature(config: Config) {
             .parse(req.body);
           const hash = await hashPassword(input.password);
           const user = ctx.db.transaction(() => {
+            // The administrator can close registration while scrypt is running.
+            const { needsSetup } = requireRegistration();
             if (ctx.db.get('SELECT id FROM users WHERE email=?', input.email))
               throw new HttpError(409, '邮箱已被使用');
             // Role selection and insert share the same write transaction, including concurrent first registrations.
-            const role = ctx.db.get('SELECT id FROM users LIMIT 1') ? 'user' : 'admin';
+            const role = needsSetup ? 'admin' : 'user';
             const user: User = {
               id: randomUUID(),
               email: input.email,

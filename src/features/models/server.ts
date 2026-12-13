@@ -16,7 +16,7 @@ import type { ImageGenerationResult } from '../../adapters/registry';
 import { nextSourceProbeDelay } from './probe-schedule';
 import type { Model, User, ApiMode, EmbeddingResult, EmbeddingUsage } from '../../shared/types';
 export { manifest } from './manifest';
-const selectModels = `SELECT m.id,m.provider_id AS providerId,p.name AS providerName,m.name,m.label,
+const selectModels = `SELECT m.id,m.provider_id AS providerId,p.name AS providerName,p.api_mode AS apiMode,m.name,m.label,
   m.vision,m.tool_calling AS toolCalling,m.enabled,m.needs_protocol_review AS needsProtocolReview,m.kind,m.context_window_tokens AS contextWindowTokens,
   m.max_output_tokens AS maxOutputTokens,m.embedding_dimensions AS embeddingDimensions,
   m.validated_dimensions AS validatedDimensions FROM models m JOIN providers p ON p.id=m.provider_id`;

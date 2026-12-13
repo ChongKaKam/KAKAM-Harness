@@ -5,6 +5,57 @@ import { api, post, patch } from '../../client/api';
 import { PageHeader, Modal, ErrorNote, Spinner, useLoad } from '../../client/components';
 import { useWorkspace } from '../../client/context';
 import type { User } from '../../shared/types';
+function RegistrationControl() {
+  const status = useLoad(() => api<{ registrationEnabled: boolean }>('/auth/status'));
+  const [confirmed, setConfirmed] = useState<boolean>();
+  const current = confirmed ?? status.data?.registrationEnabled;
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const { notify } = useWorkspace();
+  async function change(enabled: boolean) {
+    setSaving(true);
+    setError('');
+    try {
+      const result = await patch<{ registrationEnabled: boolean }>('/admin/registration', {
+        enabled,
+      });
+      setConfirmed(result.registrationEnabled);
+      notify(result.registrationEnabled ? '已开放公开注册' : '已关闭公开注册');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <>
+      <ErrorNote text={error || status.error} />
+      {status.error ? (
+        <button type="button" className="button" onClick={status.reload}>
+          重新加载注册状态
+        </button>
+      ) : current !== undefined ? (
+        <div className="notice">
+          <ShieldCheck size={17} aria-hidden="true" />
+          <div>
+            <strong>公开注册已{current ? '开放' : '关闭'}</strong>
+            <p>关闭后，已有账户仍可登录，管理员仍可添加用户。</p>
+            <button
+              type="button"
+              className="button"
+              disabled={saving}
+              onClick={() => change(!current)}
+            >
+              {current ? '关闭注册' : '开放注册'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <Spinner />
+      )}
+    </>
+  );
+}
 export function UsersPage() {
   const { user, notify } = useWorkspace();
   const { data, error, reload } = useLoad(() => api<User[]>('/admin/users'));
@@ -40,7 +91,7 @@ export function UsersPage() {
       <PageHeader
         eyebrow="PEOPLE & ACCESS"
         title="用户管理"
-        description="为每个人留一个专注的空间，并授予恰当的访问权限。"
+        description="管理账户、角色和公开注册。每位用户的对话仅本人可见。"
         action={
           <button
             className="button primary"
@@ -54,12 +105,7 @@ export function UsersPage() {
           </button>
         }
       />
-      <div className="notice">
-        <ShieldCheck size={17} />
-        <span>
-          用户的对话相互隔离。管理员管理账户、模型授权与全局用量，不通过此页面读取其他人的对话。
-        </span>
-      </div>
+      <RegistrationControl />
       <ErrorNote text={error} />
       {!data ? (
         !error && <Spinner />

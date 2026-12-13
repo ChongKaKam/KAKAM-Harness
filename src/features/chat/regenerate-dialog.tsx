@@ -32,7 +32,14 @@ export function RegenerateDialog({
         modelId={selectedId}
         effort={selectedEffort}
         disabled={disabled}
-        onModel={setSelectedId}
+        onModel={(id) => {
+          setSelectedId(id);
+          if (
+            selectedEffort === 'max' &&
+            models.find((m) => m.id === id)?.apiMode === 'gemini-interactions'
+          )
+            setSelectedEffort('none');
+        }}
         onEffort={setSelectedEffort}
       />
       <div className="modal-actions">

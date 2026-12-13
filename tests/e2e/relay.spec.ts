@@ -185,3 +185,25 @@ test('relay fits light and dark themes, large type and phone with focus restorat
     await page.evaluate((id) => localStorage.removeItem(`drift:font-size:${id}`), user.id);
   }
 });
+
+test('relay CLI download and key lifecycle', async ({ page }, info) => {
+  await useFixtureSession(page);
+  await page.goto('/#/relay');
+  await page.getByRole('button', { name: '命令行' }).click();
+  const modal = page.getByRole('dialog', { name: '命令行中转' });
+  const download = page.waitForEvent('download');
+  await modal.getByRole('link', { name: /下载 CLI/ }).click();
+  expect((await download).suggestedFilename()).toBe('drift-relay.mjs');
+  const name = 'cli-' + info.project.name;
+  await modal.getByLabel('设备名称').fill(name);
+  await modal.getByRole('button', { name: '签发中转密钥' }).click();
+  await expect(modal.getByLabel(/中转密钥（仅显示一次/)).toBeVisible();
+  expect(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '命令行' }).click();
+  await expect(modal.getByText(name, { exact: true })).toBeVisible();
+  await expect(modal.getByLabel(/中转密钥（仅显示一次/)).toHaveCount(0);
+  await modal.getByRole('button', { name: '撤销 ' + name }).click();
+  await modal.getByRole('button', { name: '确认撤销' }).click();
+  await expect(modal.getByText(name, { exact: true })).toHaveCount(0);
+});

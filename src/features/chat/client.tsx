@@ -34,6 +34,7 @@ import {
   CornerDownLeft,
 } from 'lucide-react';
 import { UserAvatar } from '../../client/user-avatar';
+import { useModelSelection } from './use-model-selection';
 import { ModelPicker } from './model-picker';
 import { ComposerActions } from './composer-actions';
 import { RegenerateDialog } from './regenerate-dialog';
@@ -50,7 +51,7 @@ import { GenerationTime } from './generation-time';
 import { copyText } from '../../client/clipboard';
 import { Markdown } from '../../client/markdown';
 import { ErrorNote, Spinner } from '../../client/components';
-import type { Attachment, ReasoningEffort } from '../../shared/types';
+import type { Attachment, HarnessMode, ReasoningEffort } from '../../shared/types';
 
 const HarnessWorkspace = lazy(() => import('./harness-workspace'));
 
@@ -111,17 +112,9 @@ export function ChatPage() {
     sourceJump.current = target;
     scroll.jumpTo(sourceTarget);
   }, [conversationId, sourceTarget, loading, messages, scroll.jumpTo]);
-  const [modelId, setModelId] = useState(localStorage.getItem('kh:model') ?? '');
-  const [effort, setEffort] = useState<ReasoningEffort>('none');
-  useEffect(() => {
-    const saved = localStorage.getItem(`drift:effort:${user.id}:${modelId}`);
-    setEffort(
-      ['low', 'medium', 'high', 'xhigh', 'max'].includes(saved ?? '')
-        ? (saved as ReasoningEffort)
-        : 'none',
-    );
-  }, [user.id, modelId]);
+  const { modelId, selected, effort, onModel, onEffort } = useModelSelection(user.id, models);
   const { content: draft, images, editing } = chatDraft;
+  const harnessMode = chatDraft.harnessMode ?? 'execute';
   function setDraft(update: SetStateAction<string>) {
     setChatDraft((current) => ({
       ...current,
@@ -178,10 +171,6 @@ export function ChatPage() {
   const input = useRef<ComposerHandle>(null);
   const file = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (!localStorage.getItem('kh:model') || !models.some((m) => m.id === modelId))
-      setModelId(models[0]?.id ?? '');
-  }, [models, modelId]);
   useEffect(() => {
     setError('');
     setRegenerating(undefined);
@@ -243,7 +232,9 @@ export function ChatPage() {
     reasoningEffort?: ReasoningEffort;
   }) {
     const replyModelId = retry?.modelId ?? modelId;
-    const productionMode = retry ? (retry.productionMode ?? 'auto') : production.mode;
+    const mode = retry ? (lastAssistant?.harnessRun?.mode ?? 'execute') : harnessMode;
+    const productionMode =
+      mode !== 'execute' ? 'auto' : retry ? (retry.productionMode ?? 'auto') : production.mode;
     if (
       busy ||
       awaitingSupplement ||
@@ -285,6 +276,7 @@ export function ChatPage() {
       images: attachments,
       ...(retry || editing ? { replaceLastMessageId: retry?.id ?? editing?.id } : {}),
       reasoningEffort: retry?.reasoningEffort ?? effort,
+      ...(mode !== 'execute' && { harnessMode: mode }),
       productionMode,
       extensions: extensions.modes,
       skills: skills.selected.map(({ id, version, scope }) => ({ id, version, scope })),
@@ -390,19 +382,18 @@ export function ChatPage() {
       }
     }
   }
-  const selected = models.find((m) => m.id === modelId);
   const empty = !conversationId && !messages.length;
   const lastUser = messages.at(-2)?.role === 'user' ? messages.at(-2) : undefined;
   const lastAssistant = messages.at(-1)?.role === 'assistant' ? messages.at(-1) : undefined;
-  function answerClarification(suggestion?: string) {
-    if (suggestion) {
-      const answer = '我采用这个建议：' + suggestion;
-      setDraft((current) =>
-        current.trimEnd().endsWith(answer)
-          ? current
-          : [current.trimEnd(), answer].filter(Boolean).join('\n\n'),
-      );
-    }
+  function continueDraft(mode?: HarnessMode, addition?: string) {
+    setChatDraft((current) => ({
+      ...current,
+      ...(mode && mode !== 'execute' && { harnessMode: mode, productionMode: 'auto' as const }),
+      content:
+        !addition || current.content.trimEnd().endsWith(addition)
+          ? current.content
+          : [current.content.trimEnd(), addition].filter(Boolean).join('\n\n'),
+    }));
     input.current?.focus();
   }
   function editLastQuestion() {
@@ -412,10 +403,12 @@ export function ChatPage() {
       previousDraft: draft,
       previousImages: images,
       previousProductionMode: production.mode,
+      previousHarnessMode: harnessMode,
     });
     setDraft(lastUser.content);
     setImages(lastUser.images);
     production.setMode(lastUser.productionMode ?? 'auto');
+    setChatDraft((current) => ({ ...current, harnessMode: lastAssistant?.harnessRun?.mode }));
     input.current?.focus();
   }
   function cancelEdit() {
@@ -423,6 +416,7 @@ export function ChatPage() {
     setDraft(editing.previousDraft);
     setImages(editing.previousImages);
     production.setMode(editing.previousProductionMode);
+    setChatDraft((current) => ({ ...current, harnessMode: editing.previousHarnessMode }));
     setEditing(undefined);
   }
   return (
@@ -482,7 +476,15 @@ export function ChatPage() {
                     </div>
                     <div className="message-content">
                       {m.harnessRun ? (
-                        <HarnessProgress run={m.harnessRun} taskId={m.id}>
+                        <HarnessProgress
+                          run={m.harnessRun}
+                          taskId={m.id}
+                          restore={
+                            !busy && !editing && !legacy
+                              ? (content) => continueDraft(m.harnessRun?.mode, content)
+                              : undefined
+                          }
+                        >
                           <SkillDetails message={m} />
                           <ExtensionDetails runs={m.extensions} />
                         </HarnessProgress>
@@ -509,7 +511,11 @@ export function ChatPage() {
                             !editing &&
                             m.status === 'complete' &&
                             m.id === lastAssistant?.id
-                              ? answerClarification
+                              ? (suggestion) =>
+                                  continueDraft(
+                                    m.harnessRun?.mode,
+                                    suggestion && '我采用这个建议：' + suggestion,
+                                  )
                               : undefined
                           }
                         />
@@ -595,14 +601,32 @@ export function ChatPage() {
                             m.id === lastAssistant?.id &&
                             lastUser &&
                             m.status === 'complete' && (
-                              <button
-                                type="button"
-                                className="copy-button"
-                                disabled={busy || !modelId}
-                                onClick={() => setRegenerating(viewKey)}
-                              >
-                                <RefreshCw size={14} /> 再次生成
-                              </button>
+                              <>
+                                {m.harnessRun?.mode === 'plan' && !m.harnessRun.clarification && (
+                                  <button
+                                    type="button"
+                                    className="copy-button"
+                                    disabled={busy || !!draft.trim() || !!images.length}
+                                    onClick={() => {
+                                      setChatDraft({
+                                        ...emptyChatDraft,
+                                        content: '请按上面的计划执行，完成后说明验证结果。',
+                                      });
+                                      input.current?.focus();
+                                    }}
+                                  >
+                                    <Pencil size={14} /> 起草执行请求
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="copy-button"
+                                  disabled={busy || !modelId}
+                                  onClick={() => setRegenerating(viewKey)}
+                                >
+                                  <RefreshCw size={14} /> 再次生成
+                                </button>
+                              </>
                             )}
                           {!legacy &&
                             !editing &&
@@ -749,6 +773,14 @@ export function ChatPage() {
                     )}
                     productionEnabled={productionEnabled}
                     productionMode={production.mode}
+                    harnessMode={harnessMode}
+                    onHarnessMode={(mode) =>
+                      setChatDraft((current) => ({
+                        ...current,
+                        harnessMode: mode,
+                        productionMode: mode === 'execute' ? current.productionMode : 'auto',
+                      }))
+                    }
                     onProductionMode={(value) => production.setMode(value)}
                     formatting={formatting}
                     onFormatting={setFormatting}
@@ -760,18 +792,8 @@ export function ChatPage() {
                     modelId={modelId}
                     effort={effort}
                     disabled={busy}
-                    onModel={(id) => {
-                      setModelId(id);
-                      try {
-                        localStorage.setItem('kh:model', id);
-                      } catch {}
-                    }}
-                    onEffort={(value) => {
-                      setEffort(value);
-                      try {
-                        localStorage.setItem(`drift:effort:${user.id}:${modelId}`, value);
-                      } catch {}
-                    }}
+                    onModel={onModel}
+                    onEffort={onEffort}
                   />
                   {canSteer && (
                     <button

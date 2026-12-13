@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
-import type { Attachment } from '../../shared/types';
+import type { Attachment, HarnessMode } from '../../shared/types';
 import type { ProductionMode } from '../llm-production/types';
 
 export interface ChatDraft {
   content: string;
   images: Attachment[];
   productionMode: ProductionMode;
+  harnessMode?: HarnessMode;
   editing?: {
     id: string;
     previousDraft: string;
     previousImages: Attachment[];
     previousProductionMode: ProductionMode;
+    previousHarnessMode?: HarnessMode;
   };
 }
 export const emptyChatDraft: ChatDraft = { content: '', images: [], productionMode: 'auto' };

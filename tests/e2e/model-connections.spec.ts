@@ -2,6 +2,124 @@ import { test, expect } from '@playwright/test';
 import { useFixtureSession } from '../e2e-session';
 import { fontSizes } from '../../src/shared/typography';
 
+test('Astra preset is opt in, editable, searchable and scoped to the current account', async ({
+  page,
+}, info) => {
+  await useFixtureSession(page);
+  const sourceName = 'Astra fixture ' + info.project.name;
+  const { id: providerId } = await (
+    await page.request.post('/api/admin/providers', {
+      data: { name: sourceName, baseUrl: 'http://127.0.0.1:3211/v1', apiMode: 'responses' },
+    })
+  ).json();
+  const { user } = await (await page.request.get('/api/auth/me')).json();
+  const writes: string[] = [];
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && /\/api\/admin\/models/.test(req.url())) writes.push(req.url());
+  });
+  try {
+    await page.goto('/#/settings/models');
+    await page.getByRole('button', { name: /模型管理与授权/ }).click();
+    await page.getByRole('button', { name: '添加模型', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '添加白名单模型' });
+    await dialog.locator('[name=providerId]').selectOption(providerId);
+    const preset = dialog.getByRole('button', { name: '填入 GPT-6.3 Astra 预设' });
+    await dialog.locator('[name=name]').fill('other-model');
+    await expect(preset).toHaveCount(0);
+    await dialog.locator('[name=name]').clear();
+    await preset.click();
+    await expect(dialog.locator('[name=name]')).toHaveValue('gpt-6.3-astra');
+    await expect(dialog.locator('[name=label]')).toHaveValue('GPT-6.3 Astra');
+    await expect(dialog.locator('[name=contextWindowTokens]')).toHaveValue('1050000');
+    await expect(dialog.locator('[name=maxOutputTokens]')).toHaveValue('128000');
+    await expect(dialog.locator('[name=toolCalling]')).toBeChecked();
+    await expect(dialog.locator('[name=vision]')).toBeChecked();
+    await dialog.locator('[name=maxOutputTokens]').fill('64000');
+    expect(writes).toHaveLength(0);
+    await dialog.getByRole('button', { name: '保存模型' }).click();
+    await expect(dialog).not.toBeVisible();
+    expect(writes).toHaveLength(1);
+    await page.goto('/#/chat');
+    const trigger = page.getByRole('button', { name: /^模型与思考程度：/ });
+    await trigger.click();
+    await page.getByRole('button', { name: '选择模型', exact: true }).click();
+    const search = page.getByRole('searchbox', { name: '搜索模型' });
+    await search.fill('工具');
+    const result = page.getByRole('radio', { name: 'GPT-6.3 Astra · ' + sourceName });
+    await expect(result).toContainText(/输出 64,?000/);
+    await search.fill(sourceName);
+    await search.press('ArrowDown');
+    await expect(result).toBeFocused();
+    await result.press('ArrowUp');
+    await expect(search).toBeFocused();
+    await search.press('Enter');
+    await expect(page.getByRole('button', { name: '选择模型', exact: true })).toContainText(
+      'GPT-6.3 Astra',
+    );
+    await page.keyboard.press('Escape');
+    await expect(trigger).toContainText('GPT-6.3 Astra');
+    const stored = await page.evaluate(
+      (uid) => [localStorage.getItem('drift:model:' + uid), localStorage.getItem('kh:model')],
+      user.id,
+    );
+    expect(stored[0]).toBeTruthy();
+    expect(stored[1]).toBeNull();
+    await page.reload();
+    await expect(trigger).toContainText('GPT-6.3 Astra');
+    expect(writes).toHaveLength(1);
+  } finally {
+    await page.request.delete('/api/admin/providers/' + providerId);
+  }
+});
+
+test('switching protocols keeps Max on Astra and excludes it on Gemini', async ({ page }) => {
+  await useFixtureSession(page);
+  const common = { kind: 'llm', enabled: true, toolCalling: true, vision: true };
+  await page.route('**/api/models', (route) =>
+    route.fulfill({
+      json: [
+        {
+          ...common,
+          id: 'astra',
+          label: 'GPT-6.3 Astra',
+          name: 'gpt-6.3-astra',
+          apiMode: 'responses',
+          providerName: 'OpenAI',
+        },
+        {
+          ...common,
+          id: 'gemini',
+          label: 'Gemini',
+          name: 'gemini-fixture',
+          apiMode: 'gemini-interactions',
+          providerName: 'AI Studio',
+        },
+      ],
+    }),
+  );
+  await page.goto('/#/chat');
+  await page.getByRole('button', { name: /^模型与思考程度：/ }).click();
+  const max = page.getByRole('button', { name: '思考程度 Max' });
+  const slider = page.getByRole('slider', { name: '思考程度' });
+  const change = async (terms: string) => {
+    await page.getByRole('button', { name: '选择模型', exact: true }).click();
+    const search = page.getByRole('searchbox', { name: '搜索模型' });
+    await search.fill(terms);
+    await search.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+    await expect(search).toBeVisible();
+    await search.press('Enter');
+  };
+  await max.click();
+  await change('Gemini 工具');
+  await expect(max).toHaveCount(0);
+  await expect(slider).toHaveValue('0');
+  await page.getByRole('button', { name: '思考程度 High', exact: true }).click();
+  await change('Astra 图片');
+  await expect(max).toHaveAttribute('aria-pressed', 'true');
+  await change('AI Studio');
+  await expect(slider).toHaveValue('3');
+});
+
 test('administrator can verify both tool rounds on the saved model', async ({ page }, info) => {
   await useFixtureSession(page);
   const { id: providerId } = await (

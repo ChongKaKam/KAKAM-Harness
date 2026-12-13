@@ -37,6 +37,7 @@ export function readPoolReport(
     COUNT(*) FILTER (WHERE error_code='rate_limit_exceeded') AS rateLimited,
     SUM(estimated_input_tokens) AS estimatedInputTokens, COUNT(*) FILTER (WHERE cost_state='manual') AS manualCalls,
     COUNT(*) FILTER (WHERE cost_state='estimated') AS pricedCalls, COUNT(*) FILTER (WHERE cost_state='partial') AS partialCalls,
+    COUNT(*) FILTER (WHERE cost_state='unknown') AS unknownCalls, COUNT(*) FILTER (WHERE cost_state='rejected') AS rejectedCalls,
     COUNT(cached) AS cacheSamples, COUNT(*) FILTER (WHERE cached>0) AS cacheHits,
     100.0*COUNT(*) FILTER (WHERE cached>0)/NULLIF(COUNT(cached),0) AS cacheRequestRate,
     100.0*COUNT(*) FILTER (WHERE status='complete')/COUNT(*) AS successRate,
@@ -46,6 +47,17 @@ export function readPoolReport(
     ...range,
   );
   const byKey = new Map(keyStats.map((s) => [s.id, s]));
+  // Historic spend belongs to the recorded scope, even after a key moves.
+  // Do not join the current key settings or require a balance snapshot.
+  const organizations = db.all<GatewayPoolReport['organizations'][number]>(
+    `SELECT organization,COUNT(DISTINCT upstream_id) AS keys,
+       COUNT(DISTINCT NULLIF(project,'')) AS projects,COUNT(*) AS calls,
+       COUNT(*) FILTER (WHERE cost_state IN ('partial','unknown')) AS unreviewedCalls,
+       SUM(cost_micros)/1000000.0 AS costUsd
+     FROM openai_gateway_attempts WHERE user_id=? AND started_at>=? AND started_at<? AND status!='pending'
+     GROUP BY organization ORDER BY costUsd DESC,organization`,
+    ...range,
+  );
   const reasons = db.all<PoolReason>(
     `SELECT a.upstream_id AS id,a.error_code AS reason,COUNT(*) AS calls
       FROM openai_gateway_attempts a WHERE a.user_id=? AND a.started_at>=? AND a.started_at<?
@@ -58,21 +70,49 @@ export function readPoolReport(
   for (const r of reasons) failovers.set(r.id, (failovers.get(r.id) ?? 0) + r.calls);
   const current = new Date(now);
   const month = Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1);
+  // Sum integer microdollars before conversion. Outstanding holds remain
+  // distinct from spend, even for incomplete requests with a partial price.
+  const billing = db.get<GatewayPoolReport['billing']>(
+    `SELECT SUM(cost_micros) FILTER (WHERE started_at>=? AND started_at<? AND status!='pending')/1000000.0 AS costUsd,
+       COUNT(*) FILTER (WHERE started_at>=? AND started_at<? AND cost_state IN ('partial','unknown')) AS unreviewedCalls,
+       COALESCE(SUM(reserved_micros) FILTER (WHERE started_at>=?),0)/1000000.0 AS reservedUsd,
+       COUNT(*) FILTER (WHERE status='pending') AS pendingCalls
+     FROM openai_gateway_attempts WHERE user_id=? AND (started_at>=? OR status='pending')`,
+    since,
+    until,
+    since,
+    until,
+    month,
+    userId,
+    Math.min(since, month),
+  )!;
   const keys = db
     .all<
       Pick<
         PoolKeyReport,
-        'id' | 'name' | 'status' | 'budgetUsd' | 'remainingBudgetUsd' | 'reservedUsd' | 'lastUsedAt'
+        | 'id'
+        | 'name'
+        | 'organization'
+        | 'project'
+        | 'routeGroup'
+        | 'status'
+        | 'monthCostUsd'
+        | 'budgetUsd'
+        | 'remainingBudgetUsd'
+        | 'reservedUsd'
+        | 'lastUsedAt'
       >
     >(
-      `SELECT k.id,k.name,CASE WHEN k.enabled=0 THEN 'disabled' WHEN k.state='cooldown' AND k.cooldown_until<=? THEN 'ready' ELSE k.state END AS status,
+      `SELECT k.id,k.name,k.organization,k.project,k.route_group AS routeGroup,CASE WHEN k.enabled=0 THEN 'disabled' WHEN k.state='cooldown' AND k.cooldown_until<=? THEN 'ready' ELSE k.state END AS status,
       k.budget_micros/1000000.0 AS budgetUsd,
+      SUM(a.cost_micros) FILTER (WHERE a.started_at>=?)/1000000.0 AS monthCostUsd,
       (k.budget_micros-COALESCE(SUM(COALESCE(a.cost_micros,0)+a.reserved_micros) FILTER (WHERE a.started_at>=?),0))/1000000.0 AS remainingBudgetUsd,
       COALESCE(SUM(a.reserved_micros) FILTER (WHERE a.started_at>=?),0)/1000000.0 AS reservedUsd,
       MAX(a.started_at) AS lastUsedAt FROM openai_gateway_upstreams k
       LEFT JOIN openai_gateway_attempts a ON a.upstream_id=k.id AND a.user_id=k.user_id
       WHERE k.user_id=? GROUP BY k.id ORDER BY k.created_at,k.id`,
       now,
+      month,
       month,
       month,
       userId,
@@ -86,6 +126,8 @@ export function readPoolReport(
       manualCalls: 0,
       pricedCalls: 0,
       partialCalls: 0,
+      unknownCalls: 0,
+      rejectedCalls: 0,
       cacheHits: 0,
       cacheSamples: 0,
       cacheRequestRate: null,
@@ -151,6 +193,8 @@ export function readPoolReport(
   return {
     granularity: hourly ? 'hour' : 'day',
     keys,
+    billing,
+    organizations,
     models,
     devices,
     daily,

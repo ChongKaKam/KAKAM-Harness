@@ -21,6 +21,7 @@ import { Empty, ErrorNote, Modal, PageHeader, Spinner, useLoad } from '../../cli
 import { useWorkspace } from '../../client/context';
 import { Markdown } from '../../client/markdown';
 import { attachmentSize, uploadAttachment } from './attachment-client';
+import { RelayCliAccess } from './cli-access';
 import { relayLimits, type RelayAttachment, type RelayCard } from './types';
 import './relay.css';
 
@@ -145,10 +146,13 @@ function RelayWorkspace() {
         title="信息中转站"
         description="跨设备保存文字和附件。默认保留三天，可分别设置长期保留。"
         action={
-          <button type="button" className="button primary" onClick={() => setEditing('new')}>
-            <Plus size={16} aria-hidden="true" />
-            新建卡片
-          </button>
+          <div className="relay-cli-actions">
+            <RelayCliAccess />
+            <button type="button" className="button primary" onClick={() => setEditing('new')}>
+              <Plus size={16} aria-hidden="true" />
+              新建卡片
+            </button>
+          </div>
         }
       />
       <ErrorNote text={error} />

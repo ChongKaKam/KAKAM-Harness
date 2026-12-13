@@ -31,7 +31,7 @@ except ImportError:
 
 BASE = "https://drift.kakamlab.com/api/openai/v1"
 KEY = re.compile(r"dsk_[A-Za-z0-9_-]{43}")
-MODEL = re.compile(r"gpt-(\d+)(?:\.(\d+))?(-codex(?:-max|-mini)?|-mini|-nano)?(-\d{4}-\d{2}-\d{2})?")
+MODEL = re.compile(r"gpt-(\d+)(?:\.(\d+))?(-astra|-sol|-terra|-luna|-codex(?:-max|-mini)?|-mini|-nano)?(-\d{4}-\d{2}-\d{2})?")
 PROVIDER = dict(name="Drift Space", base_url=BASE, wire_api="responses", supports_websockets=False)
 
 
@@ -89,8 +89,9 @@ def list_models(key):
 def select_model(models, current):
     def rank(model):
         major, minor, variant, snapshot = MODEL.fullmatch(model).groups()
-        return (int(major), int(minor or 0), variant == "-codex", variant == "-codex-max",
-                variant is None, not snapshot, model)
+        families = ("-nano", "-mini", "-codex-mini", "-luna", "-terra", "-sol", None,
+                    "-codex-max", "-codex", "-astra")
+        return (int(major), int(minor or 0), families.index(variant), not snapshot, model)
     if current in models:
         return current
     candidates = [m for m in models if MODEL.fullmatch(m)]

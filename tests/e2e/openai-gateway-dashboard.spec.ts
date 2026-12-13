@@ -56,6 +56,12 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
   const upstream = {
     id: 'upstream-a',
     name: '测试上游',
+    organization: 'org-report',
+    project: 'project-report',
+    routeGroup: 'test',
+    unknownCalls: 0,
+    rejectedCalls: 0,
+    monthCostUsd: 0.125,
     status: 'exhausted',
     ...measured,
     cacheHits: 3,
@@ -86,6 +92,25 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
     totals: measured,
     daily,
     pool: {
+      organizations: [
+        {
+          organization: 'org-one',
+          keys: 1,
+          projects: 1,
+          calls: 3,
+          unreviewedCalls: 1,
+          costUsd: 0.1,
+        },
+        {
+          organization: 'org-two',
+          keys: 1,
+          projects: 1,
+          calls: 1,
+          unreviewedCalls: 0,
+          costUsd: 0.025,
+        },
+      ],
+      billing: { costUsd: 0.125, unreviewedCalls: 1, reservedUsd: 0.05, pendingCalls: 0 },
       granularity: hourly ? 'hour' : 'day',
       keys: [upstream],
       logicalRequests: 3,
@@ -125,10 +150,15 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
     return route.fulfill({ json: fixture(days) });
   });
   await page.goto('/#/usage');
+  await page.getByLabel('统计时间范围').selectOption('90');
+  expect(requests).toBe(0);
   await page.getByRole('radio', { name: 'OpenAI 转发看板' }).click();
   await expect(page.getByRole('heading', { name: 'OpenAI 转发看板', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: '这段时间没有转发调用' })).toBeVisible();
   await page.getByRole('combobox', { name: '看板时间范围' }).selectOption('30');
+  const billing = page.getByRole('region', { name: '转发费用' });
+  await expect(billing.getByText('$0.125', { exact: true })).toBeVisible();
+  await expect(billing.getByText('1 笔')).toBeVisible();
   for (const [metric, value] of [
     ['缓存命中率', '72%'],
     ['调用成功率', '75%'],
@@ -156,13 +186,19 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
   await expect(page.getByRole('combobox', { name: '趋势指标' })).toHaveValue('cacheHitRate');
   await expect(measuredRow.getByRole('cell', { name: '72%', exact: true })).toBeVisible();
   const pool = page.getByRole('region', { name: '上游密钥报表' });
+  await expect(
+    pool
+      .getByRole('table', { name: '按出站组织汇总' })
+      .getByRole('row')
+      .filter({ hasText: 'org-two' }),
+  ).toContainText('$0.025');
   await expect(pool.getByText(/本月预算已用完/)).toBeVisible();
   await pool.getByText('测试上游', { exact: true }).click();
   await expect(pool.getByText('3 / 4 次有报告')).toBeVisible();
   await expect(pool.getByRole('rowheader', { name: '上游额度耗尽' })).toBeVisible();
   await expect(pool.getByRole('rowheader', { name: '测试机器' })).toBeVisible();
   const overflows = await page.evaluate(
-    () => document.documentElement.scrollWidth > innerWidth + 1,
+    () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
   );
   expect(overflows).toBe(false);
   await page.getByRole('combobox', { name: '看板时间范围' }).selectOption('1');
@@ -174,5 +210,8 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
   const keyHour = pool.getByRole('table', { name: '按小时统计（UTC）' });
   await expect(keyHour.getByRole('rowheader', { name: '2026-11-29 15:00' })).toBeVisible();
   await page.getByRole('radio', { name: '全部用量' }).click();
-  await expect(page.getByRole('combobox', { name: '统计时间范围' })).toBeVisible();
+  await expect(page.getByRole('combobox', { name: '统计时间范围' })).toHaveValue('90');
+  await page.getByRole('radio', { name: 'OpenAI 转发看板' }).click();
+  await expect(page.getByRole('combobox', { name: '看板时间范围' })).toHaveValue('1');
+  await expect(keyHour).toBeVisible();
 });

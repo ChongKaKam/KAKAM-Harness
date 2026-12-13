@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { raw, Router } from 'express';
 import type { Context } from 'cordis';
 import { z } from 'zod';
-import { HttpError, requireUser } from '../../kernel/http';
+import { HttpError } from '../../kernel/http';
 import { RelayAttachmentFiles } from './attachment-files';
+import { relayKeyRouter, transferAccess, webOnly } from './cli-keys';
 import { RelayStore } from './store';
 import { relayLimits } from './types';
 export { manifest } from './manifest';
@@ -59,44 +60,33 @@ export function createRelayFeature(dataDir: string) {
       const store = new RelayStore(ctx.db);
       const files = new RelayAttachmentFiles(dataDir, store);
       const router = Router();
-      router.use('/relay', requireUser);
+      router.use('/relay', transferAccess(ctx.db));
       router.get('/relay', (req, res) => {
         files.remove(store.prune());
-        res.json(store.list(req.user!.id));
+        res.json(store.list(res.locals.relayOwner));
       });
       router.post('/relay', (req, res) => {
         const input = cardSchema
           .extend({ title: cardSchema.shape.title.default('') })
           .strict()
           .parse(req.body);
-        res.status(201).json(store.create(req.user!.id, input));
+        res.status(201).json(store.create(res.locals.relayOwner, input));
       });
       router.get('/relay/:id', (req, res) => {
-        res.json(store.get(req.user!.id, idSchema.parse(req.params.id)));
-      });
-      router.patch('/relay/:id', (req, res) => {
-        res.json(
-          store.update(req.user!.id, idSchema.parse(req.params.id), updateSchema.parse(req.body)),
-        );
-      });
-      router.post('/relay/:id/persist', (req, res) => {
-        confirmSchema.parse(req.body);
-        res.json(store.persist(req.user!.id, idSchema.parse(req.params.id)));
-      });
-      router.delete('/relay/:id', (req, res) => {
-        files.remove(store.delete(req.user!.id, idSchema.parse(req.params.id)));
-        res.json({ ok: true });
+        res.json(store.get(res.locals.relayOwner, idSchema.parse(req.params.id)));
       });
       router.post('/relay/attachments', (req, res) => {
         const { title, ...input } = attachmentSchema
           .extend({ title: cardSchema.shape.title.default('') })
           .strict()
           .parse(req.body);
-        res.status(201).json(files.start(req.user!.id, randomUUID(), input, title));
+        res.status(201).json(files.start(res.locals.relayOwner, randomUUID(), input, title));
       });
       router.post('/relay/:id/attachments', (req, res) => {
         const input = attachmentSchema.strict().parse(req.body);
-        res.status(201).json(files.start(req.user!.id, idSchema.parse(req.params.id), input));
+        res
+          .status(201)
+          .json(files.start(res.locals.relayOwner, idSchema.parse(req.params.id), input));
       });
       router.put(uploadPath, async (req, res) => {
         const length = req.get('content-length');
@@ -105,7 +95,7 @@ export function createRelayFeature(dataDir: string) {
         if ((req.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity')
           throw new HttpError(415, '上传分段必须为未压缩的二进制数据');
         const progress = await files.writeChunk(
-          req.user!.id,
+          res.locals.relayOwner,
           idSchema.parse(req.params.id),
           idSchema.parse(req.params.attachmentId),
           offsetSchema.parse(req.query.offset),
@@ -118,17 +108,9 @@ export function createRelayFeature(dataDir: string) {
         );
         res.json(progress);
       });
-      router.delete(uploadPath, (req, res) => {
-        files.cancel(
-          req.user!.id,
-          idSchema.parse(req.params.id),
-          idSchema.parse(req.params.attachmentId),
-        );
-        res.json({ ok: true });
-      });
       router.get(attachmentPath + '/download', (req, res, next) => {
         const attachment = store.getAttachment(
-          req.user!.id,
+          res.locals.relayOwner,
           idSchema.parse(req.params.id),
           idSchema.parse(req.params.attachmentId),
         );
@@ -152,6 +134,30 @@ export function createRelayFeature(dataDir: string) {
             );
           },
         );
+      });
+      // New routes default to browser-only unless explicitly included above.
+      router.use('/relay', webOnly);
+      router.use('/relay/cli/keys', relayKeyRouter(ctx.db));
+      router.patch('/relay/:id', (req, res) => {
+        res.json(
+          store.update(req.user!.id, idSchema.parse(req.params.id), updateSchema.parse(req.body)),
+        );
+      });
+      router.post('/relay/:id/persist', (req, res) => {
+        confirmSchema.parse(req.body);
+        res.json(store.persist(req.user!.id, idSchema.parse(req.params.id)));
+      });
+      router.delete('/relay/:id', (req, res) => {
+        files.remove(store.delete(req.user!.id, idSchema.parse(req.params.id)));
+        res.json({ ok: true });
+      });
+      router.delete(uploadPath, (req, res) => {
+        files.cancel(
+          req.user!.id,
+          idSchema.parse(req.params.id),
+          idSchema.parse(req.params.attachmentId),
+        );
+        res.json({ ok: true });
       });
       router.post(attachmentPath + '/persist', (req, res) => {
         confirmSchema.parse(req.body);

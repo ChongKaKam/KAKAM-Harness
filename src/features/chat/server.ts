@@ -39,13 +39,18 @@ const inputSchema = z
     skills: skillSelections.optional(),
     extensions: modesSchema.default({}),
     productionMode: z.enum(['auto', 'required']).default('auto'),
+    harnessMode: z.enum(['execute', 'plan', 'review']).default('execute'),
     requestId: z.string().uuid().optional(),
     replaceLastMessageId: z.string().uuid().optional(),
     reasoningEffort: z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']).default('none'),
     content: z.string().trim().max(100_000).default(''),
     images: z.array(imageSchema).max(4).default([]),
   })
-  .refine((v) => v.content.length > 0 || v.images.length > 0, '请输入消息或添加图片');
+  .refine((v) => v.content.length > 0 || v.images.length > 0, '请输入消息或添加图片')
+  .refine(
+    (v) => v.harnessMode === 'execute' || v.productionMode !== 'required',
+    '只读模式不能同时要求交付产物',
+  );
 function validateImages(images: Attachment[]) {
   for (const image of images) {
     const [header, data] = image.data.split(',');
@@ -381,10 +386,15 @@ export function createChatFeature(maxConcurrentChats = DEFAULT_MAX_CONCURRENT_CH
       const execution = job.execution;
       let approved: WorkspaceApproval | undefined;
       const receipt = ctx.db.transaction(() =>
-        execution.steer(input.requestId, input.content, () =>
-          applyWorkspaceCommand(ctx, req.user!.id, id, input.content, (grant) => {
-            approved = grant;
-          }),
+        execution.steer(
+          input.requestId,
+          input.content,
+          execution.state.mode === 'execute'
+            ? () =>
+                applyWorkspaceCommand(ctx, req.user!.id, id, input.content, (grant) => {
+                  approved = grant;
+                })
+            : undefined,
         ),
       );
       if (approved) {
@@ -445,6 +455,7 @@ export function createChatFeature(maxConcurrentChats = DEFAULT_MAX_CONCURRENT_CH
         {
           requestId: grant.id,
           modelId: state.modelId,
+          harnessMode: state.mode,
           reasoningEffort: state.effort,
           content:
             note +
@@ -489,6 +500,8 @@ export function createChatFeature(maxConcurrentChats = DEFAULT_MAX_CONCURRENT_CH
         .update(
           JSON.stringify({
             ...input,
+            // Preserve fingerprints issued before mode selection was available.
+            harnessMode: input.harnessMode === 'execute' ? undefined : input.harnessMode,
             requestId: messageId,
             extensions: Object.entries(input.extensions).sort(([a], [b]) => a.localeCompare(b)),
           }),
@@ -518,7 +531,12 @@ export function createChatFeature(maxConcurrentChats = DEFAULT_MAX_CONCURRENT_CH
         return;
       }
       if (recorded) throw new HttpError(409, '这次回答已被替换，请使用新的请求标识');
-      if (!input.replaceLastMessageId && !input.images.length && !active.has(id)) {
+      if (
+        input.harnessMode === 'execute' &&
+        !input.replaceLastMessageId &&
+        !input.images.length &&
+        !active.has(id)
+      ) {
         let approved: WorkspaceApproval | undefined;
         const receipt = ctx.db.transaction(() => {
           const result = applyWorkspaceCommand(ctx, user.id, id, input.content, (grant) => {
@@ -560,7 +578,14 @@ export function createChatFeature(maxConcurrentChats = DEFAULT_MAX_CONCURRENT_CH
       }
       validateImages(input.images);
       const model = ctx.models.authorize(user, input.modelId, 'llm');
-      prepareConversationTools(ctx, user, input.modelId, input.content, input.productionMode);
+      prepareConversationTools(
+        ctx,
+        user,
+        input.modelId,
+        input.content,
+        input.productionMode,
+        input.harnessMode,
+      );
       const selectedSkills =
         input.skills ??
         skillSelections.parse(
@@ -720,6 +745,7 @@ export function createChatFeature(maxConcurrentChats = DEFAULT_MAX_CONCURRENT_CH
           input.modelId,
           input.reasoningEffort,
           broadcast,
+          input.harnessMode,
         );
         generation.execution = execution;
         generation.message.harnessRun = execution.state;

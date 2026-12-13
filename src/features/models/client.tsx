@@ -14,6 +14,7 @@ import { api, post, patch, remove } from '../../client/api';
 import { useWorkspace } from '../../client/context';
 import { PageHeader, Empty, ErrorNote, Modal, Spinner, useLoad } from '../../client/components';
 import { apiModeLabels } from '../../shared/types';
+import { astra, isAstra63 } from '../../shared/astra';
 import { SortableModels, type ManagedModel } from './sortable-models';
 import { ModelConnectionProbe } from './model-connection-test';
 import './models.css';
@@ -515,15 +516,6 @@ export function ModelsPage() {
                 model={modelModal}
                 providers={data.providers}
               />
-              <label>
-                显示名称
-                <input
-                  name="label"
-                  required
-                  maxLength={100}
-                  defaultValue={modelModal === 'new' ? '' : modelModal.label}
-                />
-              </label>
               {modelModal !== 'new' && (
                 <>
                   {modelModal.needsProtocolReview && (
@@ -679,7 +671,15 @@ function ModelConfigurationFields({
   const [kind, setKind] = useState<Model['kind']>(
     model === 'new' ? (provider?.apiMode === 'jev' ? 'jev' : 'llm') : model.kind,
   );
-  const supportsEmbedding = provider?.apiMode === 'responses';
+  const isResponses = provider?.apiMode === 'responses';
+  const [name, setName] = useState(model === 'new' ? '' : model.name);
+  const [label, setLabel] = useState(model === 'new' ? '' : model.label);
+  const [limits, setLimits] = useState({
+    window: model === 'new' ? '' : String(model.contextWindowTokens ?? ''),
+    output: model === 'new' ? '' : String(model.maxOutputTokens ?? ''),
+    vision: model !== 'new' && model.vision,
+    tools: model !== 'new' && Boolean(model.toolCalling),
+  });
   return (
     <>
       {model === 'new' && (
@@ -711,7 +711,14 @@ function ModelConfigurationFields({
           </label>
           <label>
             模型名称（API 标识）
-            <input name="name" required maxLength={200} placeholder="填写来源要求的精确模型名称" />
+            <input
+              name="name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+              maxLength={200}
+              placeholder="填写来源要求的精确模型名称"
+            />
           </label>
         </>
       )}
@@ -727,8 +734,8 @@ function ModelConfigurationFields({
           ) : (
             <>
               <option value="llm">LLM · 对话模型</option>
-              {supportsEmbedding && <option value="embedding">Embedding · 向量模型</option>}
-              {supportsEmbedding && <option value="image">Image · 图片生成</option>}
+              {isResponses && <option value="embedding">Embedding · 向量模型</option>}
+              {isResponses && <option value="image">Image · 图片生成</option>}
             </>
           )}
         </select>
@@ -761,6 +768,30 @@ function ModelConfigurationFields({
       )}
       {kind === 'llm' && (
         <>
+          {isResponses && (!name.trim() || isAstra63(name.trim())) && (
+            <div className="models-astra-preset">
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  if (!name.trim()) setName(astra.name);
+                  if (!label.trim()) setLabel(astra.label);
+                  setLimits({
+                    window: String(astra.contextWindowTokens),
+                    output: String(astra.maxOutputTokens),
+                    vision: true,
+                    tools: true,
+                  });
+                }}
+              >
+                填入 GPT-6.3 Astra 预设
+              </button>
+              <p className="small muted">
+                窗口 1,050,000，输入最多 922,000，输出最多 128,000
+                Token。开启图片和工具，保存前可按来源调整。
+              </p>
+            </div>
+          )}
           <label>
             上下文窗口（Token）
             <input
@@ -769,7 +800,8 @@ function ModelConfigurationFields({
               min={2}
               step={1}
               placeholder="可选，例如 1000000"
-              defaultValue={model === 'new' ? '' : (model.contextWindowTokens ?? '')}
+              value={limits.window}
+              onChange={(e) => setLimits({ ...limits, window: e.target.value })}
             />
           </label>
           <label>
@@ -780,23 +812,40 @@ function ModelConfigurationFields({
               min={1}
               step={1}
               placeholder="可选，留空沿用协议默认值"
-              defaultValue={model === 'new' ? '' : (model.maxOutputTokens ?? '')}
+              value={limits.output}
+              onChange={(e) => setLimits({ ...limits, output: e.target.value })}
             />
           </label>
           <label className="check-row">
-            <input type="checkbox" name="vision" defaultChecked={model !== 'new' && model.vision} />
+            <input
+              type="checkbox"
+              name="vision"
+              checked={limits.vision}
+              onChange={(e) => setLimits({ ...limits, vision: e.target.checked })}
+            />
             支持图片输入
           </label>
           <label className="check-row">
             <input
               type="checkbox"
               name="toolCalling"
-              defaultChecked={model !== 'new' && model.toolCalling}
+              checked={limits.tools}
+              onChange={(e) => setLimits({ ...limits, tools: e.target.checked })}
             />
             支持工具调用（Skill 参考文档与产物生成）
           </label>
         </>
       )}
+      <label>
+        显示名称
+        <input
+          name="label"
+          required
+          maxLength={100}
+          value={label}
+          onChange={(event) => setLabel(event.target.value)}
+        />
+      </label>
     </>
   );
 }

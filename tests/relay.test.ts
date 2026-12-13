@@ -1,7 +1,9 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -440,4 +442,139 @@ test('disable and re-enable revoke routes, preserve live cards and prune cards e
   assert.deepEqual(await json(`/relay/${temporary.id}`), temporary);
   await json(`/relay/${card.id}`, 'DELETE');
   await json(`/relay/${temporary.id}`, 'DELETE');
+});
+
+test('relay CLI uses revocable transfer-only credentials with no browser or cross-user authority', async () => {
+  const keys = '/relay/cli/keys';
+  assert.equal((await request(keys, 'POST', { name: 'laptop' }, '')).status, 401);
+  const { token, id } = await json<{ token: string; id: string }>(keys, 'POST', { name: 'laptop' });
+  assert.equal((await request(keys + '/' + id, 'DELETE', {}, admin)).status, 404);
+  const bearer = (path: string, method = 'GET', cookie?: string) =>
+    fetch(url + '/api' + path, {
+      method,
+      headers: {
+        authorization: 'Bearer ' + token,
+        'content-type': 'application/json',
+        ...(cookie ? { cookie } : {}),
+      },
+      ...(method !== 'GET' ? { body: JSON.stringify({ confirmed: true }) } : {}),
+    });
+  assert.equal((await bearer('/models')).status, 401);
+  assert.equal((await bearer('/auth/me')).status, 401);
+  assert.equal((await bearer('/relay', 'GET', admin)).status, 403);
+  const other = await json('/relay', 'POST', { content: '仅管理员本人可见' }, admin);
+  assert.equal((await bearer('/relay/' + other.id)).status, 404);
+  const card = await json('/relay', 'POST', { content: '受保护' });
+  const attachment = await addAttachment(card.id, '文档.txt', new Uint8Array([1, 2, 3]));
+  const file = attachmentPath(card.id, attachment.id);
+  const base = '/relay/' + card.id;
+  for (const [path, method] of [
+    [keys, 'GET'],
+    [keys, 'POST'],
+    [keys + '/' + id, 'DELETE'],
+    [base, 'DELETE'],
+    [base, 'PATCH'],
+    [base + '/persist', 'POST'],
+    [file, 'DELETE'],
+    [file + '/persist', 'POST'],
+    [file + '/upload', 'DELETE'],
+  ])
+    assert.equal((await bearer(path, method)).status, 403);
+  assert.equal((await bearer(file + '/download')).status, 200);
+  const list = await json<{ id: string; lastUsedAt: string }[]>(keys);
+  assert.ok(list[0].lastUsedAt);
+  assert.doesNotMatch(JSON.stringify(list), /drt_|key_hash/);
+  assert.notEqual(
+    application.kernel.ctx.db.get<{ key_hash: string }>(
+      'SELECT key_hash FROM relay_cli_keys WHERE id=?',
+      id,
+    )!.key_hash,
+    token,
+  );
+  const { user } = await json<{ user: { id: string } }>('/auth/me');
+  application.kernel.ctx.db.run('UPDATE users SET active=0 WHERE id=?', user.id);
+  assert.equal((await bearer('/relay')).status, 401);
+  application.kernel.ctx.db.run('UPDATE users SET active=1 WHERE id=?', user.id);
+  await stop();
+  await start();
+  assert.equal((await bearer('/relay')).status, 200);
+  await json(keys + '/' + id, 'DELETE');
+  assert.equal((await bearer('/relay')).status, 401);
+  assert.equal((await json(base)).attachments.length, 1);
+});
+
+test('standalone Node CLI transfers Markdown and multiple binary attachments without overwrites', async () => {
+  const { token } = await json<{ token: string }>('/relay/cli/keys', 'POST', { name: 'terminal' });
+  const cli = (args: string[], stdin?: string, site = url) =>
+    new Promise<string>((resolveResult, reject) => {
+      const processCli = execFile(
+        process.execPath,
+        [resolve('public/drift-relay.mjs'), ...args],
+        {
+          env: { DRIFT_RELAY_URL: site, DRIFT_RELAY_TOKEN: token },
+          cwd: directory,
+          timeout: 15000,
+        },
+        (error, stdout, stderr) => {
+          if (stderr.includes(token) || stdout.includes(token))
+            return reject(new Error('unexpected credential in output'));
+          if (error) return reject(new Error(stderr));
+          resolveResult(stdout);
+        },
+      );
+      processCli.stdin!.end(stdin);
+    });
+  const source = '  # 内部交接\n\n**内容**\n';
+  const bytes = Buffer.alloc(relayLimits.attachmentChunkBytes + 29, 0x7e);
+  bytes[0] = 0;
+  bytes[bytes.length - 1] = 0xff;
+  await writeFile(join(directory, '示例.bin'), bytes);
+  await writeFile(join(directory, 'empty.txt'), '');
+  await writeFile(join(directory, 'note.md'), source);
+  const cardId = (
+    await cli(['upload', '-', '--title', '中转', '-a', '示例.bin', '-a', 'empty.txt'], source)
+  ).trim();
+  const card = await json('/relay/' + cardId);
+  assert.equal(card.content, source);
+  assert.equal(card.title, '中转');
+  assert.equal(card.attachments.length, 2);
+  assert.equal(await cli(['download', cardId]), source);
+  const listed = JSON.parse(await cli(['list'])).find((entry: RelayCard) => entry.id === cardId);
+  assert.equal(listed.content, undefined);
+  assert.deepEqual(listed.attachments, card.attachments);
+  const attachment = card.attachments.find((file) => file.sizeBytes === bytes.length)!;
+  await cli(['download', cardId, '--attachment', attachment.id, '-o', 'saved.bin']);
+  assert.ok((await readFile(join(directory, 'saved.bin'))).equals(bytes));
+  await assert.rejects(cli(['download', cardId, '-o', 'saved.bin']), /已存在/);
+  assert.ok((await readFile(join(directory, 'saved.bin'))).equals(bytes));
+  const fileOnly = (await cli(['upload', '-a', 'empty.txt'])).trim();
+  assert.equal((await json('/relay/' + fileOnly)).attachments[0].sizeBytes, 0);
+  const noteId = (await cli(['upload', 'note.md'])).trim();
+  assert.equal((await json('/relay/' + noteId)).content, source);
+  await cli(['download', noteId, '-o', 'download.md']);
+  assert.equal(await readFile(join(directory, 'download.md'), 'utf8'), source);
+  const truncated = createServer((req, res) => {
+    if (req.url?.endsWith('/download')) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      return res.end('truncated');
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(card));
+  });
+  await new Promise<void>((done) => truncated.listen(0, '127.0.0.1', done));
+  try {
+    const site = 'http://127.0.0.1:' + (truncated.address() as { port: number }).port;
+    await assert.rejects(
+      cli(['download', cardId, '-a', attachment.id, '-o', 'failed.bin'], undefined, site),
+      /不完整/,
+    );
+    assert.equal(
+      (await readdir(directory)).some((file) => file === 'failed.bin' || file.endsWith('.part')),
+      false,
+    );
+  } finally {
+    truncated.close();
+  }
+  await assert.rejects(cli(['delete', noteId]), /无效/);
+  await assert.rejects(cli(['list'], undefined, 'http://example.test'), /HTTPS/);
 });

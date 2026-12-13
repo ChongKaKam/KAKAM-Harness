@@ -287,7 +287,18 @@
 }
 :root .settings-navigation {
   top: calc(var(--topbar-height) + var(--space-6));
-  gap: var(--space-6);
+  gap: var(--space-3);
+  max-height: calc(100dvh - var(--topbar-height) - var(--space-10));
+  overflow-y: auto;
+  padding: var(--space-1);
+}
+:root .settings-navigation > * {
+  flex-shrink: 0;
+}
+:root .settings-navigation input[type='search'] {
+  width: 100%;
+  min-width: 0;
+  font-size: var(--font-ui);
 }
 :root .settings-navigation button {
   min-height: var(--control-lg);
@@ -527,9 +538,23 @@
   }
   :root .settings-navigation {
     position: static;
+    max-height: none;
+    overflow: visible;
+    padding: 0;
     gap: var(--space-2);
-    padding-bottom: var(--space-3);
     border: 0;
+  }
+  :root .settings-nav-group {
+    flex-wrap: nowrap;
+    align-items: center;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    padding: var(--space-1);
+  }
+  :root .settings-nav-group .nav-label,
+  :root .settings-nav-group button {
+    flex: 0 0 auto;
+    white-space: nowrap;
   }
   :root .settings-navigation button,
   :root .button,

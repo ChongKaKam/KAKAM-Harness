@@ -1,6 +1,12 @@
 import { ActivityChart } from './activity-chart';
-import { useState } from 'react';
-import { Activity, ArrowDownLeft, ArrowUpRight, Hash } from 'lucide-react';
+import { Activity, useState } from 'react';
+import {
+  Activity as ActivityIcon,
+  ArrowDownLeft,
+  ArrowUpRight,
+  ArrowLeft,
+  Hash,
+} from 'lucide-react';
 import { api } from '../../client/api';
 import { useWorkspace } from '../../client/context';
 import { PageHeader, Spinner, ErrorNote, useLoad } from '../../client/components';
@@ -11,6 +17,11 @@ import { GatewayDashboardPanel } from '../openai-gateway/dashboard';
 import './usage.css';
 const number = (n: number | null) => (n === null ? '未上报' : n.toLocaleString());
 export function UsagePage() {
+  const { user } = useWorkspace();
+  return <UsageViews key={user.id} />;
+}
+
+function UsageViews() {
   const { user, features, navigate, conversationId: view } = useWorkspace();
   const gatewayEnabled =
     user.role === 'admin' && features.some((f) => f.id === 'openai-gateway' && f.enabled);
@@ -29,18 +40,32 @@ export function UsagePage() {
         }
       />
       {gatewayEnabled && (
-        <SegmentedControl
-          className="gateway-dashboard-views"
-          label="用量统计视图"
-          value={gatewayView ? 'openai-gateway' : 'all'}
-          options={[
-            { value: 'all', label: '全部用量' },
-            { value: 'openai-gateway', label: 'OpenAI 转发看板' },
-          ]}
-          onChange={(value) => navigate('usage', value === 'all' ? undefined : value)}
-        />
+        <div className="gateway-view-navigation">
+          <SegmentedControl
+            className="gateway-dashboard-views"
+            label="用量统计视图"
+            value={gatewayView ? 'openai-gateway' : 'all'}
+            options={[
+              { value: 'all', label: '全部用量' },
+              { value: 'openai-gateway', label: 'OpenAI 转发看板' },
+            ]}
+            onChange={(value) => navigate('usage', value === 'all' ? undefined : value)}
+          />
+          {gatewayView && (
+            <a className="button" href="#/settings/openai-gateway">
+              <ArrowLeft size={16} aria-hidden="true" /> 返回转发设置
+            </a>
+          )}
+        </div>
       )}
-      {gatewayView ? <GatewayDashboardPanel key={user.id} /> : <UsageOverview key={user.id} />}
+      <Activity mode={gatewayView ? 'hidden' : 'visible'}>
+        <UsageOverview />
+      </Activity>
+      {gatewayEnabled && (
+        <Activity mode={gatewayView ? 'visible' : 'hidden'}>
+          <GatewayDashboardPanel />
+        </Activity>
+      )}
     </div>
   );
 }
@@ -97,7 +122,7 @@ function UsageOverview() {
               { label: '总 Tokens', value: data.totals.total, icon: Hash },
               { label: '输入 Tokens', value: data.totals.input, icon: ArrowUpRight },
               { label: '输出 Tokens', value: data.totals.output, icon: ArrowDownLeft },
-              { label: '调用次数', value: data.totals.requests, icon: Activity },
+              { label: '调用次数', value: data.totals.requests, icon: ActivityIcon },
             ].map((s, index) => (
               <div
                 className="panel stat-card pattern-card"

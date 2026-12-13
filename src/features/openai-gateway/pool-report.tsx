@@ -81,11 +81,17 @@ function KeyReport({ pool, row }: { pool: Report; row: Report['keys'][number] })
         <span className="gateway-key-summary">
           {count(row.calls)} 次尝试 · 成功 {percent(row.successRate)} · 缓存命中{' '}
           {percent(row.cacheRequestRate)} · {usd(row.costUsd)}
+          {row.partialCalls + row.unknownCalls > 0 &&
+            ` · ${count(row.partialCalls + row.unknownCalls)} 笔待核对`}
           {row.remainingBudgetUsd !== null && row.remainingBudgetUsd <= 0 && ' · 本月预算已用完'}
         </span>
       </summary>
       {open && (
         <>
+          <p className="small muted">
+            当前路由组 {row.routeGroup} · 组织 {row.organization || '未指定'} · 项目{' '}
+            {row.project || '未指定'}
+          </p>
           <MetricList
             metrics={[
               ['出站尝试', count(row.calls)],
@@ -106,6 +112,11 @@ function KeyReport({ pool, row }: { pool: Report; row: Report['keys'][number] })
               ['本地计入费用', usd(row.costUsd)],
               ['已人工核对', `${count(row.manualCalls)} 次`],
               ['完整 / 部分计价', `${count(row.pricedCalls)} / ${count(row.partialCalls)} 次`],
+              [
+                '费用未知 / 未执行拒绝',
+                `${count(row.unknownCalls)} / ${count(row.rejectedCalls)} 次`,
+              ],
+              ['本月已记费用', usd(row.monthCostUsd)],
               ['本月预算', row.budgetUsd === null ? '未设置' : usd(row.budgetUsd)],
               ['当前可用预算', usd(row.remainingBudgetUsd)],
               ['预留金额', usd(row.reservedUsd)],
@@ -185,6 +196,23 @@ export function PoolReport({ pool }: { pool: Report }) {
           ['历史未归属调用', count(pool.unattributedCalls)],
         ]}
       />
+      {pool.organizations.length > 0 && (pool.keys.length > 1 || pool.organizations.length > 1) && (
+        <ReportTable
+          name="按出站组织汇总"
+          headers={['组织', '使用的 Key', '已知项目', '尝试', '待核对', '区间费用（USD）']}
+          rows={pool.organizations.map((row) => ({
+            key: row.organization,
+            cells: [
+              row.organization || '组织未记录',
+              count(row.keys),
+              count(row.projects),
+              count(row.calls),
+              count(row.unreviewedCalls),
+              usd(row.costUsd),
+            ],
+          }))}
+        />
+      )}
       {pool.balances.length > 0 && (
         <div>
           <h3>组织余额</h3>

@@ -1,6 +1,27 @@
+.gateway-view-navigation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
 .gateway-dashboard-views {
   max-width: 100%;
+}
+.gateway-billing-summary {
+  padding: var(--space-4);
   margin-bottom: var(--space-4);
+}
+.gateway-billing-summary p {
+  margin: var(--space-2) 0 0;
+}
+.gateway-billing-summary .gateway-key-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+}
+.gateway-billing-summary .gateway-key-metrics dd {
+  font-size: var(--font-heading-large);
+  font-weight: 600;
 }
 .gateway-dashboard {
   min-width: 0;
@@ -171,6 +192,12 @@
   line-height: 1.7;
 }
 @media (max-width: 760px) {
+  .gateway-dashboard-views .ds-segmented-control-label {
+    padding-inline: var(--space-1);
+  }
+  .gateway-dashboard :is(summary, button, a, select) {
+    scroll-margin-block: var(--topbar-height) var(--mobile-dock-space);
+  }
   .gateway-dashboard-body {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -190,6 +217,8 @@
   padding: var(--space-4);
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: var(--space-4);
 }
 .gateway-pool-report h2 {
@@ -250,16 +279,11 @@
 .gateway-org-balance dl {
   margin-top: var(--space-3);
 }
-.gateway-pool-period,
-.gateway-dashboard-report-actions {
+.gateway-pool-period {
   display: flex;
   flex-wrap: wrap;
   align-items: end;
   gap: var(--space-2);
-}
-.gateway-dashboard-report-actions {
-  justify-content: flex-end;
-  margin-bottom: var(--space-3);
 }
 .gateway-pool-period label {
   margin: 0;

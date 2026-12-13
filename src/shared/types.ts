@@ -42,6 +42,7 @@ export interface FeatureManifest {
 }
 export interface Model {
   kind: 'llm' | 'jev' | 'embedding' | 'image';
+  apiMode?: ApiMode;
   id: string;
   providerId: string;
   providerName: string;
@@ -115,7 +116,9 @@ export interface HarnessClarification {
   question: string;
   suggestion?: string;
 }
+export type HarnessMode = 'execute' | 'plan' | 'review';
 export interface HarnessRun {
+  mode?: HarnessMode;
   clarification?: HarnessClarification;
   modelId?: string;
   effort?: ReasoningEffort;

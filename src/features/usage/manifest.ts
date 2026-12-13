@@ -4,5 +4,5 @@ export const manifest: FeatureManifest = {
   name: '用量统计',
   description: '查看真实的模型 Token 消耗',
   kind: 'core',
-  version: '0.1.0',
+  version: '0.2.0',
 };

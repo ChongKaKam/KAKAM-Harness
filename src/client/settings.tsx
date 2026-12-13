@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Info, Puzzle, LockKeyhole, ArrowLeft, GitBranch, ExternalLink } from 'lucide-react';
 import type { ClientFeature } from './registry';
 import { useWorkspace } from './context';
@@ -14,6 +14,14 @@ export function SettingsPage({
   tab?: string;
 }) {
   const { user, features, refresh, navigate } = useWorkspace();
+  const [query, setQuery] = useState('');
+  const navigation = useRef<HTMLElement>(null);
+  const search = query.trim().toLowerCase();
+  useLayoutEffect(() => {
+    if (search) return;
+    const item = navigation.current?.querySelector<HTMLButtonElement>('button.active');
+    if (item) item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [tab, search, available.length]);
   const adminFeature =
     user.role === 'admin'
       ? available.find((f) => f.adminSettingsComponent && tab === `admin:${f.manifest.id}`)
@@ -22,14 +30,47 @@ export function SettingsPage({
   const Component = adminFeature
     ? adminFeature.adminSettingsComponent
     : (feature?.settingsComponent ?? feature?.component);
-  const personal = available.filter((f) => !f.manifest.adminOnly && !f.settingsParent);
-  const admin = available.filter((f) => f.manifest.adminOnly && !f.settingsParent);
-  const link = (id: string, name: string, Icon: ClientFeature['icon']) => (
+  type Entry = { id: string; name: string; icon: ClientFeature['icon']; description?: string };
+  const matches = ({ id, name, description }: Entry) =>
+    [id, name, description].join(' ').toLowerCase().includes(search);
+  const roots = available.filter((f) => !f.settingsParent);
+  const personal: Entry[] = roots
+    .filter((f) => !f.manifest.adminOnly)
+    .map((f) => ({
+      id: f.manifest.id,
+      name: f.settingsLabel ?? f.manifest.name,
+      icon: f.icon,
+      description: f.manifest.description,
+    }));
+  personal.push({ id: 'about', name: '相关信息', icon: Info, description: '版本' });
+  const admin: Entry[] =
+    user.role === 'admin'
+      ? [
+          ...roots
+            .filter((f) => f.manifest.adminOnly)
+            .map((f) => ({ ...f.manifest, icon: f.icon })),
+          ...available
+            .filter((f) => f.adminSettingsComponent)
+            .map((f) => ({
+              id: 'admin:' + f.manifest.id,
+              name: f.adminSettingsLabel ?? f.manifest.name,
+              icon: f.icon,
+            })),
+          { id: 'features', name: '功能与插件', icon: Puzzle },
+        ]
+      : [];
+  const personalEntries = personal.filter(matches);
+  const adminEntries = admin.filter(matches);
+  function select(id: string) {
+    setQuery('');
+    navigate('settings', id);
+  }
+  const link = ({ id, name, icon: Icon }: Entry) => (
     <button
       key={id}
       className={tab === id || feature?.settingsParent === id ? 'active' : ''}
       aria-current={tab === id ? 'page' : undefined}
-      onClick={() => navigate('settings', id)}
+      onClick={() => select(id)}
     >
       <Icon size={17} />
       {name}
@@ -38,31 +79,42 @@ export function SettingsPage({
   return (
     <div className="settings-page">
       <header className="settings-heading">
-        <div>
-          <span className="eyebrow">YOUR SPACE, YOUR WAY</span>
-          <h1>设置</h1>
-        </div>
+        <h1>设置</h1>
         <button className="button" onClick={() => navigate('chat')}>
           <ArrowLeft size={15} />
           返回对话
         </button>
       </header>
       <div className="settings-layout">
-        <nav className="settings-navigation" aria-label="设置分类">
-          <div className="settings-nav-group">
-            {personal.map((f) => link(f.manifest.id, f.settingsLabel ?? f.manifest.name, f.icon))}
-            {link('about', '相关信息', Info)}
-          </div>
-          {user.role === 'admin' && (
+        <nav className="settings-navigation" aria-label="设置分类" ref={navigation}>
+          <input
+            type="search"
+            aria-label="搜索设置"
+            placeholder="搜索设置"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === 'Escape') setQuery('');
+              if (event.key === 'Enter' && personalEntries.length + adminEntries.length === 1) {
+                event.preventDefault();
+                select((personalEntries[0] ?? adminEntries[0]).id);
+                event.currentTarget.blur();
+              }
+            }}
+          />
+          {!personalEntries.length && !adminEntries.length && (
+            <span role="status" className="small muted">
+              未找到匹配的设置
+            </span>
+          )}
+          {personalEntries.length > 0 && (
+            <div className="settings-nav-group">{personalEntries.map(link)}</div>
+          )}
+          {adminEntries.length > 0 && (
             <div className="settings-nav-group">
               <span className="nav-label">管理员</span>
-              {admin.map((f) => link(f.manifest.id, f.manifest.name, f.icon))}
-              {available
-                .filter((f) => f.adminSettingsComponent)
-                .map((f) =>
-                  link(`admin:${f.manifest.id}`, f.adminSettingsLabel ?? f.manifest.name, f.icon),
-                )}
-              {link('features', '功能与插件', Puzzle)}
+              {adminEntries.map(link)}
             </div>
           )}
         </nav>

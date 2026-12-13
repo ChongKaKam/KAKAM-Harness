@@ -4,7 +4,7 @@ import { api } from '../../client/api';
 import { usePatternColors } from '../../client/color-pattern';
 import { Empty, ErrorNote, Spinner, useLoad } from '../../client/components';
 import type { GatewayDashboard } from './dashboard-types';
-import { count, duration, percent } from './pool-format';
+import { count, duration, percent, usd } from './pool-format';
 import { PoolReport } from './pool-report';
 import './dashboard.css';
 import './report-table.css';
@@ -139,10 +139,37 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
       </div>
     );
   if (!data) return <Spinner />;
-  const { totals } = data;
+  const { totals, pool } = data;
+  const billing = pool?.billing;
+  const summary = billing && (
+    <section className="panel gateway-billing-summary" aria-label="转发费用">
+      <dl className="gateway-key-metrics">
+        <div>
+          <dt>区间已记费用</dt>
+          <dd>{usd(billing.costUsd)}</dd>
+        </div>
+        <div>
+          <dt>区间待核对</dt>
+          <dd>{count(billing.unreviewedCalls)} 笔</dd>
+        </div>
+        <div>
+          <dt>本月预留</dt>
+          <dd>{usd(billing.reservedUsd)}</dd>
+        </div>
+        <div>
+          <dt>正在转发</dt>
+          <dd>{count(billing.pendingCalls)} 次</dd>
+        </div>
+      </dl>
+      <p className="small muted">
+        按出站时间汇总各 Key 的本地估算与人工核对金额（USD）。预留单列，未上报的费用不计入合计。
+      </p>
+    </section>
+  );
   if (!totals.calls)
     return (
       <>
+        {summary}
         <Empty title="这段时间没有转发调用">
           可以切换时间范围，或在开发机通过转发密钥发起调用后刷新。
         </Empty>
@@ -178,6 +205,7 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
   ];
   return (
     <>
+      {summary}
       <dl className="gateway-dashboard-metrics">
         {cards.map(({ label, value, detail, icon: Icon }, index) => (
           <div
@@ -242,6 +270,7 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
 
 export function GatewayDashboardPanel() {
   const [range, setRange] = useState('7');
+  const [revision, setRevision] = useState(0);
   const [custom, setCustom] = useState<{ from: string; until: string }>();
   const today = new Date().toISOString().slice(0, 10);
   const weekAgo = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
@@ -300,25 +329,21 @@ export function GatewayDashboardPanel() {
             </button>
           </form>
         )}
+        {query && (
+          <button className="button" type="button" onClick={() => setRevision((n) => n + 1)}>
+            <RefreshCw size={14} aria-hidden="true" /> 刷新
+          </button>
+        )}
       </div>
-      {query && <PeriodReport key={query} query={query} />}
+      {query && <PeriodReport key={query} query={query} revision={revision} />}
     </div>
   );
 }
 
-function PeriodReport({ query }: { query: string }) {
+function PeriodReport({ query, revision }: { query: string; revision: number }) {
   const report = useLoad(
     () => api<GatewayDashboard>(`/admin/openai-gateway/dashboard?${query}`),
-    [query],
+    [query, revision],
   );
-  return (
-    <>
-      <div className="gateway-dashboard-report-actions">
-        <button className="button" type="button" onClick={report.reload}>
-          <RefreshCw size={14} aria-hidden="true" /> 刷新
-        </button>
-      </div>
-      <DashboardReport {...report} />
-    </>
-  );
+  return <DashboardReport {...report} />;
 }

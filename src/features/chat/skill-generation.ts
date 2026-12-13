@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Context } from 'cordis';
 import type {
   ExtensionCall,
+  HarnessMode,
   HarnessClarification,
   User,
   ReasoningEffort,
@@ -35,8 +36,14 @@ export function prepareConversationTools(
   modelId: string,
   content: string,
   productionMode: ProductionMode = 'auto',
+  harnessMode: HarnessMode = 'execute',
 ) {
-  const selection = ctx.extensions.conversationTools(user, content, productionMode === 'required');
+  const selection = ctx.extensions.conversationTools(
+    user,
+    content,
+    productionMode === 'required',
+    harnessMode !== 'execute',
+  );
   if ((selection.requirements ?? []).length) {
     const model = ctx.models.authorize(user, modelId, 'llm');
     if (
@@ -62,6 +69,7 @@ export function prepareReplyTools(
     session?: SkillSession;
     requestContent: string;
     useWorkspace?: boolean;
+    harnessMode?: HarnessMode;
     productionMode?: ProductionMode;
   },
   supportsTools: boolean,
@@ -73,6 +81,7 @@ export function prepareReplyTools(
     options.modelId,
     options.requestContent,
     options.productionMode,
+    options.harnessMode,
   );
   const production = supportsTools ? selection : undefined;
   const requirementScope = {
@@ -133,6 +142,7 @@ export async function generateReply(
     messageId: string;
     conversationId: string;
     requestContent?: string;
+    harnessMode?: HarnessMode;
     productionMode?: ProductionMode;
     messages: ProviderMessage[];
     effort: ReasoningEffort;
@@ -140,6 +150,7 @@ export async function generateReply(
     session?: SkillSession;
     useWorkspace?: boolean;
     takeSteering?(): string[];
+    acknowledgeSteering?(): void;
     hasSteering?(): boolean;
     workspaceProgress?(
       detail: string,
@@ -286,8 +297,15 @@ export async function generateReply(
             signal,
             options.effort,
           );
+      let awaitingReceipt = steering.length > 0;
       for await (const event of events) {
         signal.throwIfAborted();
+        // Building a request can still fail (e.g. context budget). Only mark
+        // the captured batch when the provider actually returns an event.
+        if (awaitingReceipt) {
+          options.acknowledgeSteering?.();
+          awaitingReceipt = false;
+        }
         if (event.type === 'usage') call.usage = event.usage;
         else if (event.type === 'text') {
           if (continuedText && event.text) {

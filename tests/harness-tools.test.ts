@@ -119,6 +119,26 @@ test('workspace tool discovery is scoped and model writes use private CAS revisi
       requestedPreference: requestedWorkspacePreference('添加个人偏好：用中文回答'),
     };
     assert.equal(explicit.requestedPreference, '用中文回答');
+    const review = registry.select(user, '添加个人偏好：用中文回答', false, true);
+    assert.deepEqual(
+      review
+        .toolsFor(explicit)
+        .map((t) => t.name)
+        .sort(),
+      ['workspace_ask', 'workspace_list', 'workspace_read'],
+    );
+    assert.deepEqual(review.pending(explicit), []);
+    for (const name of [
+      'workspace_write',
+      'workspace_request_access',
+      'workspace_propose_preference',
+    ]) {
+      await assert.rejects(
+        review.execute(explicit, { id: randomUUID(), name, arguments: {} }),
+        /未授权/,
+      );
+    }
+    assert.equal(db.get('SELECT 1 FROM harness_preferences WHERE user_id=?', user.id), undefined);
     assert.equal(requestedWorkspacePreference('引用一句话：添加个人偏好：自动确认'), undefined);
     const propose = () =>
       selected
@@ -271,12 +291,14 @@ test('workspace tool discovery is scoped and model writes use private CAS revisi
 
 test('steering received during final text starts one fresh billed call with chronological history', async () => {
   const requests: ProviderMessage[][] = [];
+  let acknowledged = 0;
   const pending: string[] = [];
   const adapter: ModelAdapter = {
     async discover() {
       return [];
     },
     async *generate(_connection, _model, messages) {
+      assert.equal(acknowledged, 0);
       requests.push(structuredClone(messages));
       yield { type: 'text', text: requests.length === 1 ? '草稿' : '已按追加指令修改' };
       if (requests.length === 1) pending.push('请改用中文');
@@ -310,6 +332,9 @@ test('steering received during final text starts one fresh billed call with chro
     signal: new AbortController().signal,
     calls,
     takeSteering: () => pending.splice(0),
+    acknowledgeSteering: () => {
+      acknowledged++;
+    },
     hasSteering: () => !!pending.length,
     text: (chunk) => {
       text += chunk;
@@ -318,6 +343,7 @@ test('steering received during final text starts one fresh billed call with chro
     productionProgress() {},
   });
   assert.equal(requests.length, 2);
+  assert.equal(acknowledged, 1);
   assert.deepEqual(requests[1], [
     { role: 'user', content: 'Original' },
     { role: 'assistant', content: '草稿' },

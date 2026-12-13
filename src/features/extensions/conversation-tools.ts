@@ -19,6 +19,8 @@ export interface ConversationToolScope {
 export interface ConversationToolProvider {
   id: string;
   instructions: string;
+  /** Explicit opt-in. Read-only turns skip all delivery requirements. */
+  readOnlyTools?: readonly string[];
   tools(user: User, scope?: ConversationToolScope): ToolDefinition[];
   requirement?(
     user: User,
@@ -56,7 +58,7 @@ export class ConversationToolRegistry {
     };
   }
 
-  select(user: User, request = '', requireDelivery = false) {
+  select(user: User, request = '', requireDelivery = false, readOnly = false) {
     const selected = new Map<
       string,
       { provider: ConversationToolProvider; abort: AbortController }
@@ -64,7 +66,13 @@ export class ConversationToolRegistry {
     const tools: ToolDefinition[] = [];
     const instructions: string[] = [];
     const requirements: ConversationToolRequirement[] = [];
-    const providers = [...this.providers.values()];
+    const providers = [...this.providers.values()].filter(
+      ({ provider }) => !readOnly || provider.readOnlyTools?.length,
+    );
+    const definitionsFor = (provider: ConversationToolProvider, scope?: ConversationToolScope) =>
+      provider
+        .tools(scope?.user ?? user, scope)
+        .filter((tool) => !readOnly || provider.readOnlyTools?.includes(tool.name));
     const protect = (
       entry: (typeof providers)[number],
       requirement: ConversationToolRequirement,
@@ -76,9 +84,11 @@ export class ConversationToolRegistry {
       },
     });
     for (const entry of providers) {
-      const requirement = entry.provider.requirement?.(user, request, requireDelivery);
-      const definitions = entry.provider.tools(user);
-      if (definitions.length) instructions.push(entry.provider.instructions);
+      const requirement = readOnly
+        ? undefined
+        : entry.provider.requirement?.(user, request, requireDelivery);
+      const definitions = definitionsFor(entry.provider);
+      if (!readOnly && definitions.length) instructions.push(entry.provider.instructions);
       if (requirement) {
         if (!definitions.some((tool) => tool.name === requirement.toolName))
           throw new HttpError(400, '所需产物工具不可用，请检查产物设置');
@@ -99,7 +109,7 @@ export class ConversationToolRegistry {
       >();
       for (const entry of providers) {
         if (entry.abort.signal.aborted) continue;
-        for (const definition of entry.provider.tools(scope.user, scope)) {
+        for (const definition of definitionsFor(entry.provider, scope)) {
           if (current.has(definition.name)) throw new HttpError(500, '工具名称冲突');
           current.set(definition.name, { definition, entry });
         }
@@ -115,6 +125,7 @@ export class ConversationToolRegistry {
       },
       pending(scope: ConversationToolScope) {
         scope.signal.throwIfAborted();
+        if (readOnly) return [];
         const dynamic = providers.flatMap((entry) => {
           if (entry.abort.signal.aborted) throw new HttpError(403, '生成工具已停用');
           return (entry.provider.requirements?.(scope) ?? []).map((requirement) =>
@@ -128,7 +139,7 @@ export class ConversationToolRegistry {
         if (
           !entry ||
           entry.abort.signal.aborted ||
-          !entry.provider.tools(scope.user, scope).some((tool) => tool.name === call.name)
+          !definitionsFor(entry.provider, scope).some((tool) => tool.name === call.name)
         )
           throw new HttpError(403, '生成工具已停用或未授权');
         const signal = AbortSignal.any([scope.signal, entry.abort.signal]);

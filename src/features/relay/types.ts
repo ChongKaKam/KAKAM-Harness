@@ -7,6 +7,13 @@ export const relayLimits = {
 };
 export const relayLifetimeMs = 3 * 24 * 60 * 60 * 1000;
 
+export interface RelayKey {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 export interface RelayAttachment {
   id: string;
   filename: string;

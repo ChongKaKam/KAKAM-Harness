@@ -1,4 +1,5 @@
 import { HttpError } from '../kernel/http';
+import { astra, isAstra63 } from '../shared/astra';
 import type { ProviderConnection, ProviderMessage } from './registry';
 
 /** Planning estimate across tokenizers. Never persist it as provider usage. */
@@ -36,10 +37,15 @@ export function estimateMessageTokens(messages: ProviderMessage[]) {
   );
 }
 
-export function availableInputTokens(window: number, outputLimit?: number | null) {
+export function availableInputTokens(
+  window: number,
+  outputLimit?: number | null,
+  responsesModel?: unknown,
+) {
   // With no upstream output limit declared, keep a local allowance for the answer.
   const output = outputLimit ?? Math.min(8192, Math.ceil(window / 8));
-  return Math.max(0, window - output);
+  const available = Math.max(0, window - output);
+  return isAstra63(responsesModel) ? Math.min(available, astra.maxInputTokens) : available;
 }
 
 export function estimateRequestTokens(body: Record<string, unknown>) {
@@ -63,6 +69,7 @@ export function checkContextBudget(connection: ProviderConnection, body: Record<
   const budget = availableInputTokens(
     window,
     typeof declaredOutput === 'number' ? declaredOutput : connection.maxOutputTokens,
+    connection.apiMode === 'responses' ? body.model : undefined,
   );
   const estimated = estimateRequestTokens(body);
   if (estimated > budget)

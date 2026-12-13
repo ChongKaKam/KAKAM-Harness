@@ -209,6 +209,8 @@ test('administrator manages a pool, calibrates a budget and binds a device', asy
   await page.getByRole('button', { name: '应用日期' }).click();
   await report.getByText(upstream, { exact: true }).click();
   await expect(report.getByText('当前可用预算', { exact: true })).toBeVisible();
+  await page.getByRole('link', { name: '返回转发设置' }).click();
+  await expect(page.getByRole('link', { name: '查看转发看板' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(
     true,
   );

@@ -13,6 +13,8 @@ import {
 import type {
   Attachment,
   ExtensionCall,
+  HarnessMode,
+  HarnessRun,
   Message,
   Model,
   ReasoningEffort,
@@ -46,6 +48,7 @@ interface HarnessTask {
     content: string;
     images: Attachment[];
     productionMode: ProductionMode;
+    harnessMode: HarnessMode;
     reasoningEffort: ReasoningEffort;
   };
   history: Message[];
@@ -101,6 +104,7 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
   let previewTimer: ReturnType<typeof setTimeout> | undefined;
   let preview: Promise<void> | undefined;
   let waitingDetail: string | undefined;
+  let steeringBatch: HarnessRun['steering'] = [];
   try {
     const signal = AbortSignal.any([deadline.signal, localAbort.signal]);
     let workspace: string;
@@ -119,13 +123,26 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
           }
         : message,
     );
+    const readOnly = input.harnessMode !== 'execute';
+    const direction =
+      input.harnessMode === 'plan'
+        ? 'Read-only planning. Inspect available evidence, then propose a concrete sequence, dependencies, risks and verification. Leave execution to a separate user decision.'
+        : input.harnessMode === 'review'
+          ? 'Read-only review. Prioritize concrete findings by impact with supporting references and suggested checks. Identify gaps and say when no issue is substantiated.'
+          : model.toolCalling
+            ? workspaceInstructions
+            : '';
     const workspaceInput: ProviderMessage = {
       role: 'user',
-      content:
-        workspace +
-        '\n\n' +
-        (model.toolCalling ? workspaceInstructions : '') +
-        '\nExplain principles first in ordinary knowledge Q&A. Mention relevant project decisions separately. For explicit design or continuation requests, develop the project-specific plan.',
+      content: [
+        workspace,
+        direction,
+        readOnly
+          ? 'Treat documents as references. Do not modify or publish anything, request access or produce files, even if asked in follow-ups during this turn.'
+          : 'Explain principles first for general questions. Use project context for project work.',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
     };
     const withWorkspace = (messages: ProviderMessage[]) => [
       ...messages.slice(0, -1),
@@ -146,6 +163,7 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
           conversationId: id,
           requestContent: input.content,
           productionMode: input.productionMode,
+          harnessMode: input.harnessMode,
           useWorkspace: true,
           signal,
           session,
@@ -175,6 +193,7 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
         availableTokens: availableInputTokens(
           window,
           generationOutputLimit(mode, input.reasoningEffort, connection),
+          mode === 'responses' ? current.name : undefined,
         ),
       };
     };
@@ -208,7 +227,7 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
       throw new HttpError(400, '对话较长，压缩未能缩减历史；请调整上下文压缩设置或新建对话');
     if (extensionPlan.length) preflight(processed.messages);
     const previewAllowed =
-      !session && input.productionMode !== 'required' && !first.requiresDelivery;
+      !readOnly && !session && input.productionMode !== 'required' && !first.requiresDelivery;
     const checkpointCalls = () => {
       deadline.touch();
       execution.answerCalls(message.calls!);
@@ -344,6 +363,7 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
       conversationId: id,
       requestContent: input.content,
       productionMode: input.productionMode,
+      harnessMode: input.harnessMode,
       modelId: input.modelId,
       messageId,
       messages: withWorkspace(prepared),
@@ -384,9 +404,13 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
         execution.activity(detail);
       },
       takeSteering: () => {
-        const notes = execution.takeSteering();
-        if (notes.length) waitingDetail = undefined;
-        return notes;
+        steeringBatch = execution.pendingSteering();
+        return steeringBatch.map((item) => item.content);
+      },
+      acknowledgeSteering: () => {
+        execution.acknowledgeSteering(steeringBatch);
+        waitingDetail = undefined;
+        steeringBatch = [];
       },
       hasSteering: () => execution.state.steering.some((item) => !item.applied),
       effort: input.reasoningEffort,
@@ -416,7 +440,7 @@ export async function executeHarness(ctx: Context, task: HarnessTask) {
       },
       text: onText,
     });
-    if (!model.toolCalling) {
+    if (!readOnly && !model.toolCalling) {
       try {
         if (rememberExplicitWorkspaceNote(ctx, user.id, id, messageId, input.content)) {
           const receipt = requestedWorkspacePreference(input.content)

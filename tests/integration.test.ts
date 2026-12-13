@@ -377,6 +377,14 @@ test('disabling a user immediately invalidates existing sessions', async () => {
   );
 });
 test('data and plugin state survive app restart', async () => {
+  const registration = '/admin/registration';
+  assert.equal((await request(registration, undefined, 'PATCH', { enabled: false })).status, 401);
+  assert.equal((await request(registration, bob, 'PATCH', { enabled: false })).status, 403);
+  assert.equal((await request(registration, admin, 'PATCH', { enabled: 'false' })).status, 400);
+  assert.equal(
+    (await json(registration, admin, 'PATCH', { enabled: false })).registrationEnabled,
+    false,
+  );
   const timing = app.kernel.ctx.db.get<{ duration_ms: number }>(
     "SELECT duration_ms FROM messages WHERE conversation_id=? AND role='assistant'",
     conversationId,
@@ -401,6 +409,18 @@ test('data and plugin state survive app restart', async () => {
   assert.equal((await json('/admin/models', admin)).length, 5);
   assert.equal((await request('/prompts', admin)).status, 404);
   assert.equal((await json('/usage', admin)).totals.total, 65);
+  assert.deepEqual(await json('/auth/status'), { needsSetup: false, registrationEnabled: false });
+  const input = { email: 'invite@example.test', displayName: '邀请用户', password: ' ' };
+  assert.equal((await request('/auth/register', undefined, 'POST', input)).status, 403);
+  assert.equal(
+    (await request('/admin/users', admin, 'POST', { ...input, role: 'user' })).status,
+    201,
+  );
+  assert.equal((await request('/auth/login', undefined, 'POST', input)).status, 200);
+  assert.equal(
+    (await json(registration, admin, 'PATCH', { enabled: true })).registrationEnabled,
+    true,
+  );
 });
 test('public registration cannot elevate roles, emails are unique, and preferences remain private', async () => {
   assert.equal((await json('/auth/status')).needsSetup, false);
@@ -859,6 +879,100 @@ test('latest question can be edited and failed reply regenerated without duplica
       })
     ).status,
     409,
+  );
+});
+
+test('read-only requests reject delivery, suppress commands and keep steering pending on stop', async () => {
+  const { id: groupId } = await json('/conversation-groups', admin, 'POST', { name: 'Read only' });
+  const { id } = await json('/conversations', admin, 'POST', { groupId });
+  const base = '/conversations/' + id;
+  const doc = await json(base + '/workspace/documents', admin, 'POST', {
+    name: 'Private.md',
+    content: 'Private draft',
+  });
+  const { id: tools } = await json('/admin/models', admin, 'POST', {
+    providerId,
+    name: 'harness-clarification',
+    label: 'Read only',
+    toolCalling: true,
+  });
+  const plan = {
+    modelId: tools,
+    requestId: randomUUID(),
+    harnessMode: 'plan',
+    content: '更新到项目',
+  };
+  const before = mock.requests.length;
+  for (const invalid of [
+    { ...plan, productionMode: 'required' },
+    { ...plan, harnessMode: 'unsafe' },
+  ]) {
+    assert.equal((await request(base + '/messages', admin, 'POST', invalid)).status, 400);
+  }
+  assert.equal(mock.requests.length, before);
+  await (await submitStream(id, admin, plan)).text();
+  const first = (await json(base, admin)).messages.at(-1);
+  assert.equal(first.harnessRun.mode, 'plan');
+  assert.equal(first.status, 'complete');
+  const outbound = mock.requests.at(-1) as { tools: { name: string }[]; input: unknown[] };
+  assert.match(JSON.stringify(outbound.input), /Read-only planning/);
+  assert.deepEqual(outbound.tools.map((t) => t.name).sort(), [
+    'workspace_ask',
+    'workspace_list',
+    'workspace_read',
+  ]);
+  assert.equal(
+    (await json(base + '/messages', admin, 'POST', { ...plan, harnessMode: 'execute' }))
+      .replayedWithDifferentContent,
+    true,
+  );
+  assert.equal(mock.requests.length, before + 1);
+  const memory = async () =>
+    (await json(base + '/workspace', admin)).documents.find(
+      (d: { kind: string }) => d.kind === 'memory',
+    );
+  const version = (await memory()).version;
+  await (
+    await submitStream(id, admin, {
+      modelId,
+      content: '请记住：不能写入这条偏好',
+      harnessMode: 'review',
+    })
+  ).text();
+  assert.equal((await memory()).version, version);
+  assert.match(JSON.stringify(mock.requests.at(-1)), /Read-only review/);
+  const slow = (await json('/admin/models', admin)).find(
+    (m: { name: string }) => m.name === 'slow',
+  );
+  const messageId = randomUUID();
+  const stream = await submitStream(id, admin, {
+    modelId: slow.id,
+    requestId: messageId,
+    content: '检查材料',
+    harnessMode: 'review',
+  });
+  const reader = stream.body!.getReader();
+  let text = '';
+  while (!text.includes('"delta"')) {
+    const part = await reader.read();
+    assert(!part.done);
+    text += new TextDecoder().decode(part.value);
+  }
+  const steering = { messageId, requestId: randomUUID(), content: '更新到项目' };
+  assert.equal((await json(base + '/steer', admin, 'POST', steering)).receipt, undefined);
+  await json(base + '/steer', admin, 'POST', steering);
+  await json(base + '/stop', admin, 'POST');
+  while (!(await reader.read()).done) {
+    /* wait for the terminal snapshot */
+  }
+  const stopped = (await json(base, admin)).messages.at(-1);
+  assert.equal(stopped.status, 'cancelled');
+  assert.deepEqual(stopped.harnessRun.steering, [
+    { id: steering.requestId, content: steering.content, applied: false },
+  ]);
+  assert.equal(
+    app.kernel.ctx.db.get('SELECT 1 FROM harness_publications WHERE document_id=?', doc.id),
+    undefined,
   );
 });
 

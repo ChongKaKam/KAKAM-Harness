@@ -263,3 +263,39 @@
     min-width: 44px;
   }
 }
+
+.relay-cli-actions,
+.relay-cli-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.relay-cli {
+  display: grid;
+  gap: var(--space-4);
+  font-size: var(--font-ui);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.relay-cli pre {
+  white-space: pre-wrap;
+  padding: var(--space-3);
+  background: var(--surface-alt);
+  border-radius: var(--radius-control);
+  font-size: var(--font-code);
+}
+.relay-cli-key {
+  justify-content: space-between;
+}
+.relay-cli-key > div:first-child {
+  flex: 1 1 160px;
+}
+.relay-cli-key strong {
+  font-weight: 600;
+}
+.relay-cli p,
+.relay-cli pre {
+  margin: 0;
+}

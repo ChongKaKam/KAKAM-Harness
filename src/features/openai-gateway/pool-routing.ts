@@ -27,6 +27,7 @@ export interface PoolKey extends Boundary {
   budget_micros: number | null;
   budget_mode: string;
   used: number;
+  organizationUsed: number | null;
   active: number;
   requests: number;
   balance: number | null;
@@ -105,10 +106,19 @@ function candidates(db: Database, device: GatewayDevice, now: number) {
   const date = new Date(now);
   const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
   return db.all<PoolKey>(
-    `WITH monthly AS (
+    `WITH charges AS (
+       SELECT a.upstream_id,COALESCE(NULLIF(a.organization,''),k.organization) AS organization,
+         a.cost_micros,a.reserved_micros,a.status
+       FROM openai_gateway_attempts a JOIN openai_gateway_upstreams k
+         ON k.id=a.upstream_id AND k.user_id=a.user_id AND k.route_group=?
+       WHERE a.user_id=? AND a.started_at>=?
+     ), monthly AS (
        SELECT upstream_id, SUM(COALESCE(cost_micros,0)+reserved_micros) AS used,
          SUM(status='pending') AS active,COUNT(*) AS requests
-       FROM openai_gateway_attempts WHERE user_id=? AND started_at>=? GROUP BY upstream_id
+       FROM charges GROUP BY upstream_id
+     ), organizations AS (
+       SELECT organization, SUM(COALESCE(cost_micros,0)+reserved_micros) AS used
+       FROM charges WHERE organization!='' GROUP BY organization
      ), balances AS (
        SELECT b.organization,CASE WHEN p.pause_when_stale=1 AND b.confirmed_at<?
          THEN 0 ELSE b.balance_micros-COALESCE(SUM(COALESCE(a.cost_micros,0)+a.reserved_micros),0) END AS balance
@@ -119,10 +129,12 @@ function candidates(db: Database, device: GatewayDevice, now: number) {
          AND (a.started_at>=b.confirmed_at OR a.status='pending' OR a.ended_at>=b.confirmed_at)
        WHERE b.user_id=? GROUP BY b.organization
      ) SELECT u.*, COALESCE(m.used,0) AS used,COALESCE(m.active,0) AS active,
-         COALESCE(m.requests,0) AS requests,b.balance FROM openai_gateway_upstreams u
+         COALESCE(m.requests,0) AS requests,b.balance,o.used AS organizationUsed FROM openai_gateway_upstreams u
+       LEFT JOIN organizations o ON o.organization=u.organization
        LEFT JOIN monthly m ON m.upstream_id=u.id LEFT JOIN balances b ON b.organization=u.organization
        WHERE u.user_id=? AND u.route_group=? AND ((? IS NULL AND u.legacy_only=0) OR u.id=?)
        ORDER BY u.created_at,u.id`,
+    device.routeGroup,
     device.userId,
     monthStart,
     now - balanceStaleMs,
@@ -251,7 +263,9 @@ function chooseNewKey(eligible: PoolKey[], projected: number) {
       groups.set(scope, group);
     }
     group.keys.push(key);
-    group.load.used += key.used;
+    // Routing includes disabled siblings. Only legacy attempts lacking a
+    // recorded organization follow the key. Never reassign a balance charge.
+    group.load.used = key.organization ? (key.organizationUsed ?? 0) : key.used;
     group.load.share += capacity(key);
     group.load.weight += key.weight;
     group.load.active += key.active;

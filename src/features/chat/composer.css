@@ -478,4 +478,10 @@ label.chat-composer-menu-item {
     max-width: 100px;
     min-height: 44px;
   }
+  .chat-composer-actions[data-read-only='true'] {
+    flex-shrink: 0;
+  }
+  .chat-composer-actions[data-read-only='true'] .chat-composer-chip > svg {
+    display: none;
+  }
 }

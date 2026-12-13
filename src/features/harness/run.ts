@@ -2,6 +2,7 @@ import type { Context } from 'cordis';
 import type {
   ExtensionCall,
   ExtensionRun,
+  HarnessMode,
   HarnessRun,
   ReasoningEffort,
   StreamEvent,
@@ -25,8 +26,9 @@ export class HarnessExecution {
     modelId: string,
     effort: ReasoningEffort,
     private publish: (event: StreamEvent) => void,
+    mode: HarnessMode = 'execute',
   ) {
-    Object.assign(this.state, { modelId, effort });
+    Object.assign(this.state, { modelId, effort, mode });
     this.save();
   }
 
@@ -94,12 +96,13 @@ export class HarnessExecution {
     return receipt;
   }
 
-  takeSteering() {
-    const pending = this.state.steering.filter((item) => !item.applied);
-    if (pending.length) {
-      for (const item of pending) item.applied = true;
-      this.save();
-    }
-    return pending.map((item) => item.content);
+  pendingSteering() {
+    return this.state.steering.filter((item) => !item.applied);
+  }
+
+  acknowledgeSteering(batch: HarnessRun['steering']) {
+    if (!batch.length) return;
+    for (const item of batch) item.applied = true;
+    this.save();
   }
 }

@@ -34,7 +34,8 @@ assert not any(key in a for a in args), "device key exposed in curl arguments"
 assert args[-1] == os.environ["FIXTURE_URL"] + "/models"
 assert sys.stdin.read().strip() == "Authorization: Bearer " + key
 Path(os.environ["FIXTURE_PROBE"]).touch()
-print(json.dumps({"data":[{"id":"gpt-5.4"}]}) + "\\n" + os.environ["FIXTURE_HTTP"], end="")
+models = os.environ.get("FIXTURE_MODELS", "gpt-5.4").split()
+print(json.dumps({"data":[{"id":name} for name in models]}) + "\\n" + os.environ["FIXTURE_HTTP"], end="")
 """
 
 
@@ -111,6 +112,7 @@ class TerminalInstaller(unittest.TestCase):
                     "FIXTURE_HTTP": "200", "FIXTURE_PROBE": str(self.probe)}
 
     def test_install_and_rerun_using_saved_key(self):
+        self.env["FIXTURE_MODELS"] = "gpt-5.4 gpt-6.3-astra"
         code, output = piped_install(self.home, self.env, KEY)
         self.assertEqual(code, 0, output)
         self.assertTrue(self.probe.is_file())
@@ -136,6 +138,12 @@ class TerminalInstaller(unittest.TestCase):
         self.assertTrue(self.probe.is_file())
         self.assertTrue(first_config == self.config.read_bytes())
         self.assertEqual(self.auth.read_bytes(), AUTH)
+
+    def test_select_available_astra_when_existing_model_is_unavailable(self):
+        self.env["FIXTURE_MODELS"] = "gpt-6.2-sol gpt-6.3-astra-2026-12-10 gpt-6.3-astra"
+        code, output = piped_install(self.home, self.env, KEY)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(tomllib.loads(self.config.read_text())["model"], "gpt-6.3-astra")
 
     def test_migrate_legacy_key_and_active_profile(self):
         legacy_dir = self.home / ".codex-drift"

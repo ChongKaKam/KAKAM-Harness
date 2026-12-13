@@ -33,7 +33,7 @@ Cordis 固定在 `3.18.1` 稳定版；不依赖 `latest` 的候选版本。启�
 
 服务端入口 [`server/main.ts`](../src/server/main.ts) 读取配置并调用 `createApp(config)`。后者创建 Kernel，按 auth → users → models → openai-gateway → extensions → llm-production → search → chat → usage → prompts → relay → preferences → context-manager → memory 注册，再启动 Context。Kernel 先安装 Database、HttpService、AdapterRegistry 和 OpenAI 兼容、Anthropic Messages、Gemini Interactions、Jev Adapter。新增 feature 需要显式导入和 `kernel.register()`，没有目录自动发现。
 
-浏览器 API 先经过全局 HTTP / Origin / JSON 校验，再从 Cookie 解析 `req.user`，最后进入活动 Router。开发机转发入口在自己的 Router 中独立验证 Bearer 密钥。Kernel 负责装配与启停，并不是每个业务 HTTP 请求都调用一次的分发器。`HttpService.register()` 返回移除 Router 的函数；它是路由卸载能立即生效的关键。
+浏览器 API 先经过全局 HTTP / Origin / JSON 校验，再从 Cookie 解析 `req.user`，最后进入活动 Router。开发机转发与[中转 CLI](FEATURES.md#中转-cli-权限)在各自的 Router 验证独立 Bearer 凭据。中转凭据的用户范围仅存在于本次响应的 `res.locals.relayOwner`，不授予网页身份、其他 API 或管理能力。Kernel 负责装配与启停，并不是每个业务 HTTP 请求都调用一次的分发器。`HttpService.register()` 返回移除 Router 的函数；它是路由卸载能立即生效的关键。
 
 客户端入口 [`client/main.tsx`](../src/client/main.tsx) 创建 UiProvider 和 App。App 解析 hash 路由、加载当前用户、获取服务器 feature 状态；编译期 `clientFeatures` 与运行时目录取交集，决定可见组件。UI 隐藏不代表后端已经鉴权，后端仍独立执行权限与归属校验。
 
@@ -59,6 +59,8 @@ Models 的管理页受管理员限制，但已授权模型列表 API 向普通�
 ## 关键边界
 
 - `Context` 是共享能力，不放 `currentUser`。网页 API 请求通过 HttpOnly Cookie 解析出自己的 `Request.user`；跨 feature 服务显式接收 `User` 参数。
+- [公开注册开关](FEATURES.md#公开注册)属于 `auth` 核心，保存在 SQLite `settings`。`users` 只提供管理入口。密码哈希在事务外计算，事务内重新检查开关和首位用户身份。
+- [对话模式](HARNESS.md#本轮模式)随任务快照持久化。规划和审阅在聊天口令、工具选择、实际执行和无工具模型的写入路径各自限制权限。
 - `models` 是白名单。探测到的供应商模型不会自动启用；管理员明确创建白名单条目。来源 `providers` 与模型 `models` 分表，授权 `model_grants` 以 `(model_id,user_id)` 为复合主键。
 - `ModelsService.authorize(user, modelId)` 在每次模型调用前检查白名单、enabled 和授权。管理员也不能调用停用的模型。撤销权限对下一次请求生效，已在执行的请求可完成或由用户停止。
 - 所有会话操作同时检查 `conversation.id + user.id`。管理员可管理用户及全局统计，但会话 API 不提供读取其他用户对话的旁路。
@@ -112,7 +114,7 @@ Core 和可选插件都按 feature 组织；“core”指平台启动必须具�
 | 上下文快照 / 交接模型偏好      | `context_snapshots`、`context_preferences`                                                                                      | 按账户与对话隔离，编辑 / 重试保留快照，删除对话级联清理                           |
 | 明暗模式 / 色系 / Chatbot 头像 | `ui_preferences`                                                                                                                | 以 user_id 隔离；浏览器有外观缓存，服务器是账户持久化来源                         |
 | 字号                           | localStorage `drift:font-size:<userId>`                                                                                         | 按账户和当前浏览器保存，不随服务器备份迁移                                        |
-| 最近模型 / 思考程度            | `kh:model` / `drift:effort:<userId>:<modelId>`                                                                                  | 最近模型是浏览器级偏好，实际使用仍受用户模型列表和后端授权约束                    |
+| 最近模型 / 思考程度            | `drift:model:<userId>` / `drift:effort:<userId>:<modelId>`                                                                      | 按账户隔离。旧 `kh:model` 只在仍获授权时迁移一次，不可用时回退到可用列表首项。    |
 
 平台 SQLite 表结构和追加迁移集中在 [`kernel/database.ts`](../src/kernel/database.ts)。其事务回调同步执行，不能把 async 函数 / await 放入其中；网络 I/O 应在事务外完成。Memory 独立 PostgreSQL 表由 [`kernel/memory-database.ts`](../src/kernel/memory-database.ts) 在插件初始化时集中迁移，允许异步数据库事务，但模型 / 网络请求仍不能放入事务。两种数据库之间没有跨库外键或分布式事务。未来改变持久化格式时要兼容已有数据，具体扩展步骤见功能指南。
 
