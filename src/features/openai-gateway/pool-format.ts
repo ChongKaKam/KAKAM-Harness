@@ -10,12 +10,20 @@ export function usd(amount: number | null) {
   return amount === null ? '—' : money.format(amount);
 }
 
+export function cost(calls: number, value: number | null) {
+  if (!calls) return usd(0);
+  return value === null ? '金额未知' : usd(value);
+}
+
 const statuses: Record<string, string> = {
   ready: '可用',
   exhausted: '额度耗尽',
   invalid: '密钥失效',
   cooldown: '冷却中',
   disabled: '已停用',
+  budget: '强制预算已用完',
+  balance: '组织可用余额不足',
+  stale: '组织余额过期，已暂停',
 };
 export function statusLabel(state: string) {
   return statuses[state] ?? state;

@@ -73,13 +73,24 @@ export function readGatewayDashboard(
   const firstDay = Math.floor(since / bucketMs) * bucketMs;
   const bucketCount = Math.ceil((until - firstDay) / bucketMs);
 
+  // Use dispatch time throughout this dashboard. Only records predating the
+  // attempt ledger have to fall back to the completion timestamp.
   const samples = `WITH samples AS (
+    SELECT ${hourly ? "strftime('%Y-%m-%d %H:00',a.started_at/1000,'unixepoch')" : "date(a.started_at/1000,'unixepoch')"} AS day,
+      a.status,u.input_tokens,u.output_tokens,u.total_tokens,
+      CASE WHEN m.cached_input_tokens BETWEEN 0 AND u.input_tokens THEN m.cached_input_tokens END AS cached,
+      CASE WHEN a.status='complete' THEN m.duration_ms END AS success_ms
+    FROM openai_gateway_attempts a LEFT JOIN usage u ON u.id=a.usage_id AND u.user_id=a.user_id
+    LEFT JOIN openai_gateway_metrics m ON m.usage_id=u.id
+    WHERE a.user_id=? AND a.started_at>=? AND a.started_at<? AND a.status!='pending'
+    UNION ALL
     SELECT ${hourly ? "strftime('%Y-%m-%d %H:00', u.created_at)" : 'substr(u.created_at,1,10)'} AS day, u.status, u.input_tokens, u.output_tokens, u.total_tokens,
       CASE WHEN m.cached_input_tokens BETWEEN 0 AND u.input_tokens THEN m.cached_input_tokens END AS cached,
       CASE WHEN u.status='complete' THEN m.duration_ms END AS success_ms
     FROM usage u JOIN openai_gateway_metrics m ON m.usage_id=u.id
     WHERE u.user_id=? AND u.created_at>=? AND u.created_at<?
       AND u.status IN ('complete','error','cancelled')
+      AND NOT EXISTS (SELECT 1 FROM openai_gateway_attempts a WHERE a.user_id=u.user_id AND a.usage_id=u.id)
   )`;
   // Also aggregate an empty set for calendar days with no calls. This preserves
   // the distinction between zero calls and an unknown token count.
@@ -88,6 +99,9 @@ export function readGatewayDashboard(
       SELECT day, ${aggregates} FROM samples GROUP BY day
       UNION ALL SELECT 'total', ${aggregates} FROM samples
       UNION ALL SELECT 'empty', ${aggregates} FROM samples WHERE 0`,
+    userId,
+    since,
+    until,
     userId,
     new Date(since).toISOString(),
     new Date(until).toISOString(),

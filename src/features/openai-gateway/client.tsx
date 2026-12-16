@@ -6,6 +6,7 @@ import { ErrorNote, Modal, PageHeader, Spinner, useLoad } from '../../client/com
 import { useWorkspace } from '../../client/context';
 import { createCodexInstaller } from './codex-installer';
 import { DeviceRouteDialog, PoolSettings } from './pool-settings';
+import { statusLabel } from './pool-format';
 import type { GatewayPool, PoolDevice } from './pool-types';
 import './gateway.css';
 
@@ -23,11 +24,11 @@ export function GatewaySettingsPage() {
   return <GatewaySettingsContent key={user.id} />;
 }
 
-function CodexTerminalSetup() {
+function TerminalCommand({ command, label }: { command: string; label: string }) {
   const [copyResult, setCopyResult] = useState<'copied' | 'failed'>();
   async function copyCommand() {
     try {
-      await copyText(installCommand);
+      await copyText(command);
       setCopyResult('copied');
     } catch {
       setCopyResult('failed');
@@ -35,20 +36,40 @@ function CodexTerminalSetup() {
   }
 
   return (
+    <>
+      <code className="openai-gateway-command">{command}</code>
+      <button className="button" onClick={() => void copyCommand()} aria-live="polite">
+        <Copy size={15} aria-hidden="true" />
+        {copyResult === 'copied' ? label + '已复制' : '复制' + label}
+      </button>
+      {copyResult === 'failed' && <ErrorNote text="复制失败，请选中命令手动复制。" />}
+    </>
+  );
+}
+
+function CodexTerminalSetup() {
+  return (
     <section className="openai-gateway-install-section">
       <h3>配置 Codex CLI</h3>
       <p className="small muted">
         在开发机的终端运行，按提示粘贴设备密钥。若已有可用的 codex-drift，按回车即可沿用密钥。
       </p>
-      <code className="openai-gateway-command">{installCommand}</code>
-      <button className="button" onClick={() => void copyCommand()} aria-live="polite">
-        <Copy size={15} aria-hidden="true" />
-        {copyResult === 'copied' ? '配置命令已复制' : '复制配置命令'}
-      </button>
-      {copyResult === 'failed' && <ErrorNote text="复制失败，请选中命令手动复制。" />}
+      <TerminalCommand command={installCommand} label="配置命令" />
       <p className="small muted">
         配置完成后，在项目目录直接运行 <code>codex</code>。
       </p>
+      <details>
+        <summary>看不到用量？检查开发机是否连到 Drift</summary>
+        <p className="small muted">
+          在使用 Codex
+          的终端执行，检查默认配置和设备路由。命令不会改写配置或调用模型。到看板按设备编号查看接入时间和最近实际出站。
+        </p>
+        <TerminalCommand command={installCommand + ' -s -- --check'} label="检查命令" />
+        <p className="small muted">
+          使用独立启动器时把末尾参数换成 <code>--check-drift</code>。其他客户端可用{' '}
+          <code>--check-key</code> 隐藏输入设备密钥，只验证该密钥。
+        </p>
+      </details>
     </section>
   );
 }
@@ -379,7 +400,8 @@ function GatewaySettingsContent() {
                   return (
                     <li key={key.id}>
                       <div>
-                        <strong>{key.name}</strong>
+                        <strong>{key.name}</strong>{' '}
+                        <span className="small muted">#{key.id.slice(0, 8)}</span>
                         <p className="small muted">
                           <code>{key.prefix}…</code> ·{' '}
                           <time dateTime={new Date(key.createdAt).toISOString()}>
@@ -389,6 +411,13 @@ function GatewaySettingsContent() {
                         {device && (
                           <p className="small muted">
                             路由组 {device.routeGroup} · {fixed ? `固定 ${fixed.name}` : '自动路由'}
+                            {fixed && (!fixed.enabled || fixed.state !== 'ready') && (
+                              <span className="gateway-account-alert">
+                                {' '}
+                                · {statusLabel(fixed.enabled ? fixed.state : 'disabled')}
+                                ，固定路由不会自动换 Key
+                              </span>
+                            )}
                           </p>
                         )}
                       </div>

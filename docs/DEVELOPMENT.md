@@ -1,6 +1,6 @@
 # Drift Space 开发指南
 
-本指南让新加入的开发者和模型快速理解项目、选择扩展位置并保持风格一致。内容依据当前 v0.9.0 源码；版本以 [`APP_VERSION`](../src/shared/version.ts) 和 [`package.json`](../package.json) 为准。规范变化需要与实现一起更新文档，不要求每次文档修改都发布新版本。
+本指南让新加入的开发者和模型快速理解项目、选择扩展位置并保持风格一致。内容依据当前 v0.9.1 源码；版本以 [`APP_VERSION`](../src/shared/version.ts) 和 [`package.json`](../package.json) 为准。规范变化需要与实现一起更新文档，不要求每次文档修改都发布新版本。
 
 ## 阅读地图
 
@@ -209,6 +209,8 @@ git diff --check
 Skill 库兼容回归位于 `tests/prompts.test.ts`（编辑、标签校验、账户隔离、三类 LLM Adapter、真实用量、停用取消）与 `tests/e2e/prompts.spec.ts`（设置模型、生成简介、编辑 / 搜索 / 标签、明暗和四档字号）；旧库升级与重启保存在 `tests/kernel.test.ts` 验证。局部迭代运行受影响用例即可，无需每次执行全部浏览器套件。
 
 Skill 文档读取与工具循环回归在 `tests/skills.test.ts`，模型工具夹具在 `tests/skill-provider-fixture.ts`，覆盖两种文本协议、版本绑定、读取权限、累计用量、断线、停用和停止。迁移覆盖在 `tests/kernel.test.ts`，浏览器在 `tests/e2e/skills.spec.ts`；原提示词用例继续验证兼容接口和管理页面。后续执行环境的工作范围集中在 [Skill TODO](SKILLS_TODO.md)，这些能力尚未实现。
+
+OpenAI 转发改动使用 `./node_modules/.bin/tsx --test tests/openai-gateway*.test.ts`。终端脚本使用 `python3 -B -m unittest discover -s tests -p test_codex_terminal_installer.py`。构建后用 `./node_modules/.bin/playwright test tests/e2e/openai-gateway-*.spec.ts` 验证设置、看板和双设备从出站到余额的链路。测试只用临时数据库、模拟上游和测试设备。
 
 信息中转站的针对性回归为 `npx tsx --test tests/relay.test.ts`，覆盖账户隔离、分段上传和重试、大小限制、正文和附件独立到期与持久化、清理、启停、旧库升级与重启保存。构建后运行 `npx playwright test tests/e2e/relay.spec.ts` 验证 Markdown 及附件操作与桌面 / 手机布局。使用临时 SQLite 和临时文件目录，不调用模型。
 

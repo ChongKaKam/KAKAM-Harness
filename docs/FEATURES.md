@@ -331,23 +331,25 @@ ctx.effect(() => {
 | `GET /api/admin/openai-gateway/dashboard`   | 管理员本人转发调用的汇总与每日指标，`days` 可选 1、7、30、90，或提供 UTC 日期 `from` 和 `until` |
 | `POST /api/admin/openai-gateway/keys`       | 已配置时传 `{name}`，以 HTTP 201 一次性返回 `{key}`，设备密钥只存摘要和显示前缀                 |
 | `DELETE /api/admin/openai-gateway/keys/:id` | 按当前管理员与密钥 ID 撤销，后续请求立即失效                                                    |
+| `GET /api/openai/v1/drift/status`           | 校验设备与本地路由，返回 `deviceRef`、`upstreamRef` 和 `status`，不访问上游                     |
 | `GET /api/openai/v1/models`                 | 合并该设备获准且可用的上游模型目录，应用模型筛选                                                |
 | `POST /api/openai/v1/responses`             | 接收原生 Responses 请求，支持 JSON、SSE 和显式重放工具调用及结果                                |
 | `POST /api/openai/v1/chat/completions`      | 接收原生 Chat Completions 请求，支持 JSON 和 SSE，流式请求向上游索取实际用量                    |
 
 管理员池接口共用 `/api/admin/openai-gateway` 前缀。每个操作限当前管理员，网页只获取脱敏凭据。
 
-| 子路径                                                    | 行为                                                                           |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `GET /pool`                                               | 上游配置、设备绑定、各组织的余额和最近手工确认记录                             |
-| `POST /upstreams`、`PATCH /upstreams/:id`                 | 添加、轮换、停用及调整模型、路由组、权重和月预算                               |
-| `POST /upstreams/:id/test`、`POST /upstreams/:id/recover` | 只测试官方模型列表；管理员确认后恢复可调度状态                                 |
-| `PATCH /keys/:id/route`                                   | 更改设备的路由组或固定上游；签发设备时也可传 `routeGroup` 和 `fixedUpstreamId` |
-| `PUT /balances`                                           | 记录组织余额和确认时间，最新快照作为本地余额起点                               |
-| `GET /prices`、`PUT /prices`                              | 查看当前有效费率，按模型、层级、输入长度门槛保存本地价格版本                   |
-| `GET /reviews`、`POST /reviews/:id`                       | 分页读取待核对的终态尝试，确认金额并释放其剩余预留                             |
+| 子路径                                                    | 行为                                                                                            |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `GET /pool`                                               | 上游配置、设备绑定、组织余额与历史、按 Key 的当前账目 `accounts`                                |
+| `POST /upstreams`、`PATCH /upstreams/:id`                 | 添加、轮换、停用及调整模型、路由组、权重和月预算                                                |
+| `POST /upstreams/:id/test`、`POST /upstreams/:id/recover` | 只测试官方模型列表；管理员确认后恢复可调度状态                                                  |
+| `PATCH /keys/:id/route`                                   | 更改设备的路由组或固定上游；签发设备时也可传 `routeGroup` 和 `fixedUpstreamId`                  |
+| `PUT /upstreams/:id/balance`                              | 未配置组织时保存独立起算余额 `balanceUsd`、可选毫秒时间戳 `confirmedAt`。金额传 `null` 停止跟踪 |
+| `PUT /balances`                                           | 记录组织余额和确认时间，最新快照作为本地余额起点                                                |
+| `GET /prices`、`PUT /prices`                              | 查看当前有效费率，按模型、层级、输入长度门槛保存本地价格版本                                    |
+| `GET /reviews`、`POST /reviews/:id`                       | 兼容旧工具的管理员纠错接口，仅限本人费用不完整的终态尝试。自动计费不调用此接口                  |
 
-正式站的公开静态脚本 `/install.sh` 为当前用户的 Codex CLI 配置转发。脚本在终端读取设备密钥，也可沿用已有 `codex-drift` 的正式站连接，成功请求模型列表后才写入配置。设置页和设备密钥签发弹窗提供同一条命令。自建站点继续按本站地址生成独立启动器。
+正式站的公开静态脚本 `/install.sh` 为当前用户的 Codex CLI 配置转发。脚本在终端读取设备密钥，也可沿用已有 `codex-drift` 的正式站连接，成功请求模型列表后才写入配置。设置页和设备密钥签发弹窗提供同一条命令。自建站点继续按本站地址生成独立启动器。只检查连接可用 `--check`、`--check-drift` 或 `--check-key`，见[终端接入检查](../README.md#检查开发机接入)。
 
 公开静态文件 `/export-cc-switch.sh` 在设备上读取已有的 `codex-drift` 连接，只在本机生成含设备凭据的 CC Switch 导入文件。
 
@@ -359,13 +361,15 @@ ctx.effect(() => {
 
 项目文件 ID、已存储的历史引用（如 `item_reference`、`previous_response_id`）、后台任务、远端容器和文件检索超出当前转发范围。普通消息与结果可带标识符，所需内容仍须随请求发送。读取本地文件等操作在开发机执行。网关校验返回 HTTP 400，`error.code` 区分不支持的条目（`unsupported_item_type`）、缺字段的历史（`invalid_replay_item`）、存储引用（`stored_reference_not_supported`）等原因，`error.param` 指明位置，例如 `input[2].encrypted_content`。错误不会回显输入正文或密文。网关只记录出站请求用量、状态及归属，不创建站内对话或保存提示词、回答正文。
 
-并发按签发管理员合计，网关与网页聊天分别计数，均读取 `MAX_CONCURRENT_CHATS`（默认 5）。达到上限返回 429。单次转发最长 10 分钟，客户端断开、停用插件或服务关闭会取消进行中的上游请求。每次出站生成各记一条 `[OpenAI Gateway] 模型名` 用量，按上游最新累计值记录，缺失字段保留 NULL。
+并发按签发管理员合计，网关与网页聊天分别计数，均读取 `MAX_CONCURRENT_CHATS`（默认 5）。达到上限返回 429。上游连续 10 分钟无进展或单次转发达到 60 分钟会超时，客户端断开、停用插件或服务关闭会取消进行中的上游请求。每次出站生成各记一条 `[OpenAI Gateway] 模型名` 用量，按上游最新累计值记录，缺失字段保留 NULL。
 
 ### 转发看板指标
 
-`pool.billing` 按出站时段给出终态尝试的已记美元合计 `costUsd`（无可确认金额时为 `null`）及待核对笔数 `unreviewedCalls`，另给出当前 UTC 月预留 `reservedUsd` 与当前在途数 `pendingCalls`。`pool.organizations` 以出站时的组织 ID 分组，包含上游 Key 数、已知项目数、尝试数、待核对数和费用。缺失组织的记录单列。`pool.keys` 同时给出当前组织、项目、路由组、月度费用与各费用状态笔数。汇总口径见[本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md#费用预留和余额)。
+`pool.billing` 按出站时段给出终态尝试的已记美元合计 `costUsd` 和计费不完整笔数 `unreviewedCalls`（沿用旧字段名，无审核要求）。没有可确认金额时为 `null`。本月在途预留 `reservedUsd` 与终态未覆盖的参考值 `uncertainUsd` 分开，`pendingCalls` 显示全部在途数。`pool.organizations` 按出站组织分组，缺失组织的记录在 API 中以空串单列，页面按各自 Key 展示。`pool.keys` 同时提供区间、本月、累计费用和可用预算。`pool.incompleteReasons` 按上游和原因汇总区间缺口。[本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md#费用预留和余额)
 
-看板按完成日期（UTC）展示所选时段及逐日数据，仅计当前管理员实际发往 OpenAI、已有终态的生成请求。模型列表请求不参与统计。鉴权失败和本地并发拦截在出站前结束，上游拒绝的生成请求计入失败。每次出站调用单独计数，同一次 Codex 工具交互可能产生多次调用。
+`pool.deviceActivity` 包含本人仍有效的全部设备、当前绑定、区间与累计用量、最近实际出站、检查、模型列表和本地拦截。`pool.recentAttempts` 每把上游最多返回最近 5 条尝试，含在途，独立于时间筛选。响应头 `X-Drift-Request-Id` 对应同一设备请求的 `requestId`，切换上游时共用该编号。设备自检只返回设备 UUID 的前 8 个字符、固定上游的同长度编号（自动路由为 `null`）与粗略的本地可用状态。`ready` 不保证特定模型或请求可用。
+
+看板按出站日期（UTC，旧版缺少出站时间时按完成日期）展示所选时段及逐日数据，仅计当前管理员实际发往 OpenAI、已有终态的生成请求。模型列表请求不参与统计。鉴权失败和本地并发拦截在出站前结束，上游拒绝的生成请求计入失败。每次出站调用单独计数，同一次 Codex 工具交互可能产生多次调用。
 
 | 指标         | 口径                                                                                                                                          |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |

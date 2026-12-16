@@ -10,7 +10,7 @@ import type { GatewayPrice, GatewayTier } from './pricing-types';
 const unitRate = z.number().min(0).max(100_000);
 const rule = z.strictObject({
   model: z.string().trim().min(1).max(200),
-  tier: z.enum(['default', 'priority', 'flex']),
+  tier: z.enum(['default', 'priority', 'flex', 'ultrafast']),
   thresholdTokens: z.number().int().min(0).max(100_000_000),
   input: unitRate,
   cached: unitRate,
@@ -69,6 +69,35 @@ modelRates('gpt-5.2', 1.75, 0.175, 14);
 modelRates('gpt-5-codex', 1.25, 0.125, 10);
 modelRates('gpt-4o', 2.5, 1.25, 10);
 modelRates('gpt-4o-mini', 0.15, 0.075, 0.6);
+
+// Derive only officially supported tiers, keeping each context threshold and
+// its own version. Local rates continue to take precedence.
+function addTier(model: string, tier: GatewayTier, factor: number, effective = '2026-12-16') {
+  for (const base of builtin.filter((p) => p.model === model && p.tier === 'default')) {
+    const scale = (amount: number) => Number((amount * factor).toFixed(8));
+    builtin.push({
+      ...base,
+      tier,
+      id: [effective, model, tier, base.thresholdTokens].join('/'),
+      effectiveAt: Date.parse(effective),
+      input: scale(base.input),
+      output: scale(base.output),
+      cached: scale(base.cached),
+      write30m: base.write30m === null ? null : scale(base.write30m),
+      write12h: base.write12h === null ? null : scale(base.write12h),
+    });
+  }
+}
+for (const model of ['gpt-6.1-terra', 'gpt-6-luna']) addTier(model, 'priority', 2);
+for (const model of ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna'])
+  addTier(model, 'flex', 0.5);
+addTier('gpt-6.1-sol', 'ultrafast', 6);
+for (const model of ['gpt-6.2-astra', 'gpt-6.2-sol']) {
+  addTier(model, 'ultrafast', 3);
+  // March 1, midnight Pacific time (before daylight saving).
+  addTier(model, 'ultrafast', 6, '2027-03-01T08:00:00Z');
+}
+builtin.sort((a, b) => b.effectiveAt - a.effectiveAt);
 // Published maximum output for the models in this snapshot. A local-only model needs an explicit limit.
 const outputLimits = new Map(
   builtin.map(({ model }) => [model, model.startsWith('gpt-4o') ? 16384 : 128000]),
@@ -217,6 +246,25 @@ function cacheWrites(body: Body, d: GatewayCostDetails, total: number) {
   if (lifetimes.has('30m')) return { short: total, long: 0 };
 }
 
+// Responses in explicit-only mode with no breakpoints neither read nor write
+// cache. Price the reported input, leaving the provider's token fields as-is.
+function explicitWithoutCache(body: Body) {
+  const options = body.prompt_cache_options as { mode?: unknown } | undefined;
+  if (options?.mode !== 'explicit' || body.messages !== undefined) return false;
+  if (typeof body.input === 'string') return true;
+  return (
+    Array.isArray(body.input) &&
+    !body.input.some(
+      (item) =>
+        item?.prompt_cache_breakpoint ||
+        (Array.isArray(item?.content) &&
+          item.content.some(
+            (part: { prompt_cache_breakpoint?: unknown } | null) => part?.prompt_cache_breakpoint,
+          )),
+    )
+  );
+}
+
 export function readGatewayCost(
   db: Database,
   userId: string,
@@ -268,7 +316,15 @@ export function readGatewayCost(
       (d.writes30m ?? 0) > writes ||
       (d.writes12h ?? 0) > writes);
   if (conflictingWrites) complete = false;
-  else if (d.input === 0 && !d.cached && !writes) add(0, p.input);
+  else if (
+    count(d.input) &&
+    !d.cached &&
+    !writes &&
+    !d.writes30m &&
+    !d.writes12h &&
+    (d.input === 0 || explicitWithoutCache(body))
+  )
+    add(d.input, p.input);
   else if (
     count(d.input) &&
     count(d.cached) &&
@@ -276,8 +332,10 @@ export function readGatewayCost(
     (writes === null || (count(writes) && writes + d.cached <= d.input))
   ) {
     add(d.cached, p.cached);
-    if (writes === null) complete = false;
-    else {
+    if (writes === null) {
+      // Fully cached input has no remaining tokens that could incur a write.
+      if (d.input !== d.cached || d.writes30m || d.writes12h) complete = false;
+    } else {
       add(d.input - d.cached - writes, p.input);
       if (writes > 0) {
         const split = cacheWrites(body, d, writes);

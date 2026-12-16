@@ -27,6 +27,84 @@
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
+.gateway-accounts {
+  margin-bottom: var(--space-4);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.gateway-accounts :is(h2, h3, p, ul, ol, dl, dd) {
+  margin: 0;
+}
+.gateway-accounts h2 {
+  font-size: var(--font-heading-small);
+}
+.gateway-account-grid {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 328px), 1fr));
+  align-items: start;
+}
+.gateway-account-card,
+.gateway-devices {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-4);
+  font-size: var(--font-caption);
+}
+.gateway-accounts :is(h3, .gateway-device-line strong) {
+  font-size: var(--font-ui);
+}
+.gateway-accounts :is(.gateway-account-card header, .gateway-device-line) {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+}
+.gateway-account-card dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+.gateway-account-card dt,
+.gateway-accounts small {
+  color: var(--muted);
+  font-size: var(--font-caption);
+  font-weight: 400;
+}
+.gateway-account-card dd {
+  font-size: var(--font-ui);
+  font-weight: 600;
+}
+.gateway-account-card dl div:nth-child(-n + 2) dd {
+  font-size: var(--font-heading-small);
+}
+.gateway-account-card details summary {
+  padding-block: var(--space-2);
+  cursor: pointer;
+}
+.gateway-accounts :is(ul, ol) {
+  list-style: none;
+  padding: 0;
+}
+.gateway-accounts li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding-block: var(--space-2);
+  gap: var(--space-1);
+}
+.gateway-accounts li + li {
+  border-top: 1px solid var(--line);
+}
+.gateway-account-alert {
+  color: #a51d2d;
+}
+[data-theme='dark'] .gateway-account-alert {
+  color: #ffa0a8;
+}
 .gateway-dashboard-toolbar,
 .gateway-dashboard-section-heading {
   display: flex;

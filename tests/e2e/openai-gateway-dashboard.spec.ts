@@ -52,7 +52,6 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
         date.setUTCDate(date.getUTCDate() - daysAgo);
         return { day: date.toISOString().slice(0, 10), ...(daysAgo === 10 ? measured : empty) };
       });
-  if (days === 7) return { days, totals: empty, daily };
   const upstream = {
     id: 'upstream-a',
     name: '测试上游',
@@ -74,7 +73,19 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
     budgetUsd: 1,
     remainingBudgetUsd: 0,
     reservedUsd: 0,
-    lastUsedAt: null,
+    lastUsedAt: Date.now() - 10 * 86400000,
+    lifetimeCalls: 4,
+    lifetimeCostUsd: 0.125,
+    lifetimeIncompleteCalls: 1,
+    monthCalls: 4,
+    monthIncompleteCalls: 1,
+    budgetMode: 'warn' as const,
+    uncertainUsd: 0.05,
+    pendingCalls: 0,
+    balanceUsd: null,
+    confirmedAt: null,
+    estimatedRemainingUsd: null,
+    balanceIncompleteCalls: 0,
     rateLimited: 0,
     failovers: 1,
   };
@@ -89,7 +100,7 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
   return {
     days,
     granularity: hourly ? 'hour' : 'day',
-    totals: measured,
+    totals: days === 7 ? empty : measured,
     daily,
     pool: {
       organizations: [
@@ -110,9 +121,36 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
           costUsd: 0.025,
         },
       ],
-      billing: { costUsd: 0.125, unreviewedCalls: 1, reservedUsd: 0.05, pendingCalls: 0 },
+      billing: {
+        costUsd: days === 7 ? null : 0.125,
+        unreviewedCalls: days === 7 ? 0 : 1,
+        reservedUsd: 0,
+        uncertainUsd: 0.05,
+        pendingCalls: 0,
+      },
       granularity: hourly ? 'hour' : 'day',
-      keys: [upstream],
+      keys: [
+        days === 7 ? { ...upstream, calls: 0, costUsd: null } : upstream,
+        {
+          ...upstream,
+          id: 'upstream-b',
+          name: '备用上游',
+          organization: '',
+          status: 'ready',
+          calls: 0,
+          costUsd: null,
+          lifetimeCalls: 0,
+          lifetimeCostUsd: null,
+          lifetimeIncompleteCalls: 0,
+          monthCalls: 0,
+          monthCostUsd: null,
+          monthIncompleteCalls: 0,
+          remainingBudgetUsd: 1,
+          uncertainUsd: 0,
+          partialCalls: 0,
+          lastUsedAt: null,
+        },
+      ],
       logicalRequests: 3,
       logicalSucceeded: 3,
       failovers: 1,
@@ -131,8 +169,46 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
           ]
         : [],
       models: [],
-      devices: [group],
+      devices: days === 7 ? [] : [group],
+      deviceActivity: [
+        {
+          id: group.key,
+          name: group.name,
+          routeGroup: 'test',
+          fixedUpstreamId: 'upstream-b',
+          lastUpstreamId: upstream.id,
+          lastDispatchAt: upstream.lastUsedAt,
+          checkedAt: Date.now(),
+          listedAt: null,
+          blockedAt: Date.now(),
+          blockReason: 'budget',
+          blockStatus: 503,
+          calls: days === 7 ? 0 : 4,
+          costUsd: days === 7 ? null : 0.125,
+          lifetimeCalls: 4,
+          lifetimeCostUsd: 0.125,
+          incompleteCalls: 1,
+          pendingCalls: 0,
+        },
+      ],
+      recentAttempts: [
+        {
+          requestId: '12345678-abcd',
+          attemptNo: 1,
+          deviceId: group.key,
+          upstreamId: upstream.id,
+          model: 'fixture-codex',
+          startedAt: upstream.lastUsedAt,
+          status: 'complete',
+          errorCode: null,
+          totalTokens: 120,
+          costState: 'estimated',
+          costUsd: 0.125,
+        },
+      ],
       reasons: [{ id: upstream.id, reason: 'insufficient_quota', calls: 1 }],
+      incompleteReasons:
+        days === 7 ? [] : [{ id: upstream.id, reason: 'gateway_timeout', calls: 1 }],
     },
   };
 }
@@ -154,11 +230,32 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
   expect(requests).toBe(0);
   await page.getByRole('radio', { name: 'OpenAI 转发看板' }).click();
   await expect(page.getByRole('heading', { name: 'OpenAI 转发看板', exact: true })).toBeVisible();
+  await expect(page.getByLabel('看板时间范围')).toHaveValue('30');
+  await page.getByLabel('看板时间范围').selectOption('7');
   await expect(page.getByRole('heading', { name: '这段时间没有转发调用' })).toBeVisible();
+  const accounts = page.getByRole('region', { name: '分 Key 费用' });
+  await expect(accounts.getByRole('article')).toHaveCount(2);
+  const first = accounts.getByRole('article', { name: '测试上游 的费用' });
+  await expect(first.getByText('累计费用 · 4 次')).toBeVisible();
+  await first.getByText(/查看最近 1 次/).click();
+  await expect(first.getByRole('listitem').filter({ hasText: 'fixture-codex' })).toContainText(
+    '自动计价',
+  );
+  const devices = accounts.getByRole('region', { name: '设备 Key 活动' });
+  await expect(devices).toContainText('固定到 备用上游');
+  await expect(devices).toContainText('→ 测试上游');
+  await expect(devices).toContainText('HTTP 503');
+  await expect(accounts.getByText('尚无出站记录')).toBeVisible();
+  await expect(page.getByText(/待核对|确认入账/)).toHaveCount(0);
+  const beforeFocus = requests;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect.poll(() => requests).toBeGreaterThan(beforeFocus);
+  await expect(first.getByText(/fixture-codex/)).toBeVisible();
   await page.getByRole('combobox', { name: '看板时间范围' }).selectOption('30');
   const billing = page.getByRole('region', { name: '转发费用' });
   await expect(billing.getByText('$0.125', { exact: true })).toBeVisible();
   await expect(billing.getByText('1 笔')).toBeVisible();
+  await expect(accounts.getByText(/转发超时 1 次/)).toBeVisible();
   for (const [metric, value] of [
     ['缓存命中率', '72%'],
     ['调用成功率', '75%'],

@@ -623,6 +623,19 @@ export class Database extends Service {
         );
         CREATE INDEX IF NOT EXISTS idx_gateway_attempt_owner ON openai_gateway_attempts(user_id,started_at);
         CREATE INDEX IF NOT EXISTS idx_gateway_attempt_upstream ON openai_gateway_attempts(upstream_id,started_at);
+        CREATE INDEX IF NOT EXISTS idx_gateway_attempt_device ON openai_gateway_attempts(user_id,device_id,started_at);
+        CREATE TABLE IF NOT EXISTS openai_gateway_device_activity (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          device_id TEXT NOT NULL REFERENCES openai_gateway_keys(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('check','models','blocked')), occurred_at INTEGER NOT NULL,
+          http_status INTEGER NOT NULL, reason TEXT, PRIMARY KEY(user_id,device_id,kind)
+        );
+        CREATE TABLE IF NOT EXISTS openai_gateway_key_balances (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          upstream_id TEXT NOT NULL REFERENCES openai_gateway_upstreams(id) ON DELETE CASCADE,
+          balance_micros INTEGER NOT NULL CHECK(balance_micros>=0), confirmed_at INTEGER NOT NULL,
+          PRIMARY KEY(user_id,upstream_id)
+        );
         CREATE INDEX IF NOT EXISTS idx_gateway_attempt_organization ON openai_gateway_attempts(user_id,organization,started_at);
         CREATE INDEX IF NOT EXISTS idx_gateway_attempt_review ON openai_gateway_attempts(user_id,ended_at,id)
           WHERE ended_at IS NOT NULL AND cost_state IN ('partial','unknown');

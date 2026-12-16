@@ -18,6 +18,7 @@ import {
   type PoolKey,
 } from './pool-routing';
 import { createHistoryRecorder } from './history-origin';
+import { recordActivity, recordRefusal } from './device-activity';
 import { GatewayInputError, validateInput, validateTools } from './request-validation';
 import {
   readFailure,
@@ -96,6 +97,27 @@ function handleError(error: unknown, res: Response) {
   } else res.status(status).json({ error: detail });
 }
 
+// Long Codex responses can continue well beyond ten minutes. Progress only
+// renews the idle limit. There is still an independent, finite upper bound.
+export function gatewayDeadline(idleMs = 10 * 60_000, totalMs = 60 * 60_000) {
+  const controller = new AbortController();
+  const expire = () => controller.abort(new HttpError(504, 'OpenAI request timed out.'));
+  let stopped = false;
+  const idle = setTimeout(expire, idleMs).unref();
+  const total = setTimeout(expire, totalMs).unref();
+  return {
+    signal: controller.signal,
+    progress: () => {
+      if (!stopped && !controller.signal.aborted) idle.refresh();
+    },
+    stop: () => {
+      stopped = true;
+      clearTimeout(idle);
+      clearTimeout(total);
+    },
+  };
+}
+
 export function createProxyRouter(
   ctx: Context,
   vault: SecretVault,
@@ -143,6 +165,25 @@ export function createProxyRouter(
     res.locals.gateway = resolveGatewayDevice(ctx, req.get('authorization'));
     next();
   });
+  router.get(prefix + '/drift/status', (_req, res) => {
+    const device: GatewayDevice = res.locals.gateway;
+    let status = 'ready';
+    try {
+      const keys = catalogKeys(db, device);
+      if (!keys.length) status = 'budget';
+      else if (!keys.some((key) => !!readCredential(vault, key.encrypted_key)))
+        status = 'unreadable_credential';
+    } catch (error) {
+      if (!(error instanceof PoolUnavailable)) throw error;
+      status = error.reason;
+    }
+    recordActivity(db, device, 'check', 200, status);
+    res.json({
+      deviceRef: device.deviceId.slice(0, 8),
+      upstreamRef: device.fixedUpstreamId?.slice(0, 8) ?? null,
+      status,
+    });
+  });
   const forwardEndpoint =
     (endpoint: 'models' | 'responses' | 'chat/completions') =>
     async (req: Request, res: Response) => {
@@ -157,8 +198,8 @@ export function createProxyRouter(
         throw new HttpError(429, 'Too many concurrent gateway requests.');
 
       const controller = new AbortController();
-      const timeout = AbortSignal.timeout(10 * 60_000);
-      const signal = AbortSignal.any([controller.signal, timeout]);
+      const deadline = gatewayDeadline();
+      const signal = AbortSignal.any([controller.signal, deadline.signal]);
       const disconnect = () => {
         if (!res.writableEnded) controller.abort();
       };
@@ -187,6 +228,7 @@ export function createProxyRouter(
         !body.tools.some((t) => t.type === 'web_search_preview');
       const freshResult = (): RelayResult => ({
         standardWebSearch,
+        onProgress: deadline.progress,
         usage: null,
         cachedInputTokens: null,
         status: 'error',
@@ -194,7 +236,11 @@ export function createProxyRouter(
       const catalog = async () => {
         const keys = catalogKeys(db, device);
         if (!keys.length)
-          throw new PoolUnavailable('No available upstream key in this device route group.');
+          throw new PoolUnavailable(
+            'No available upstream key in this device route group.',
+            undefined,
+            'budget',
+          );
         const models = new Map<string, unknown>();
         let listed = false;
         let failure: UpstreamFailure | undefined;
@@ -208,7 +254,7 @@ export function createProxyRouter(
               failure ??= rejection;
               continue;
             }
-            const payload = await readJSON(response);
+            const payload = await readJSON(response, deadline.progress);
             if (!Array.isArray(payload.data))
               throw new HttpError(502, 'OpenAI returned an invalid model list.');
             listed = true;
@@ -235,14 +281,26 @@ export function createProxyRouter(
           }
         }
         signal.throwIfAborted();
-        if (listed) res.json({ object: 'list', data: [...models.values()] });
-        else if (failure) sendFailure(res, failure);
-        else throw error ?? new HttpError(502, 'Could not load the OpenAI model list.');
+        if (listed) {
+          recordActivity(db, device, 'models', 200);
+          res.json({ object: 'list', data: [...models.values()] });
+        } else if (failure) {
+          recordActivity(
+            db,
+            device,
+            'blocked',
+            failure.status,
+            failure.code ?? 'catalog_unavailable',
+          );
+          sendFailure(res, failure);
+        } else throw error ?? new HttpError(502, 'Could not load the OpenAI model list.');
       };
       const forward = async () => {
+        let dispatched = false;
         try {
           if (!body) return await catalog();
           const requestId = randomUUID();
+          res.set('X-Drift-Request-Id', requestId);
           const route = sessionRoute(req, device, body);
           let previous: PoolAttempt | undefined;
           let previousFailure: UpstreamFailure | undefined;
@@ -265,6 +323,7 @@ export function createProxyRouter(
                 return sendFailure(res, previousFailure);
               throw e;
             }
+            dispatched = true;
             const result = freshResult();
             result.onAcceptedOutput = attempt.confirmBinding;
             if (responses)
@@ -279,6 +338,7 @@ export function createProxyRouter(
             let status: number | null = null;
             try {
               const response = await issue(attempt.key);
+              deadline.progress();
               status = response.status;
               if (response.ok) {
                 await relayResponse(response, res, result, signal, responses);
@@ -293,7 +353,7 @@ export function createProxyRouter(
                 return sendFailure(res, failure);
             } catch (e) {
               if (controller.signal.aborted) result.status = 'cancelled';
-              errorCode = timeout.aborted
+              errorCode = deadline.signal.aborted
                 ? 'gateway_timeout'
                 : controller.signal.aborted
                   ? 'gateway_cancelled'
@@ -319,13 +379,11 @@ export function createProxyRouter(
             previousFailure = failure;
           }
         } catch (error) {
-          handleError(
-            timeout.aborted
-              ? new HttpError(504, 'OpenAI request timed out.')
-              : (controller.signal.reason ?? error),
-            res,
-          );
+          const cause = signal.reason ?? error;
+          if (!dispatched) recordRefusal(db, device, cause);
+          handleError(cause, res);
         } finally {
+          deadline.stop();
           res.off('close', disconnect);
           active.delete(controller);
         }
@@ -337,10 +395,14 @@ export function createProxyRouter(
   router.get(prefix + '/models', forwardEndpoint('models'));
   router.post(prefix + '/responses', forwardEndpoint('responses'));
   router.post(prefix + '/chat/completions', forwardEndpoint('chat/completions'));
-  router.use(prefix, (_req, res) =>
-    res.status(404).json(sdkError(404, 'Unknown gateway endpoint.')),
-  );
-  const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => handleError(error, res);
+  router.use(prefix, (_req, res) => {
+    recordActivity(db, res.locals.gateway, 'blocked', 404, 'unsupported_endpoint');
+    res.status(404).json(sdkError(404, 'Unknown gateway endpoint.'));
+  });
+  const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
+    if (res.locals.gateway) recordRefusal(db, res.locals.gateway, error);
+    handleError(error, res);
+  };
   router.use(prefix, errorHandler);
   return router;
 }

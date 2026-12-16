@@ -262,7 +262,8 @@ test('pool report separates failover attempts, cache samples, UTC periods and cu
   assert.deepEqual(pool.billing, {
     costUsd: 0.15,
     unreviewedCalls: 1,
-    reservedUsd: 0.1,
+    reservedUsd: 0,
+    uncertainUsd: 0.1,
     pendingCalls: 0,
   });
   assert.equal(pool.keys.find((k) => k.id === first)!.rejectedCalls, 1);
@@ -280,8 +281,9 @@ test('pool report separates failover attempts, cache samples, UTC periods and cu
   assert.equal(b.totalTokens, 120);
   assert.equal(b.estimatedInputTokens, 100);
   assert.equal(b.costUsd, 0.15);
-  assert.equal(b.reservedUsd, 0.1);
-  assert.equal(b.remainingBudgetUsd, 9.75);
+  assert.equal(b.reservedUsd, 0);
+  assert.equal(b.uncertainUsd, 0.1);
+  assert.equal(b.remainingBudgetUsd, 9.85);
   assert.equal(pool.balances[0].estimatedRemainingUsd, 14.75);
   assert.equal(pool.balances[0].unknownCalls, 1);
   assert.equal(pool.keys.find((k) => k.id === empty)!.cacheHitRate, null);
@@ -349,6 +351,96 @@ test('Astra prices distinguish Fast, long context, explicit write lifetimes and 
   assert.equal(cost(mixed, { writes12h: 200, writes30m: 400, writeTotal: null }).complete, true);
   assert.equal(cost(mixed, { writeTotal: 0 }).complete, true);
   assert.equal(cost({ prompt_cache_options: { ttl: '12h' } }).costMicros, base + 600 * 10);
+});
+
+test('a request crossing UTC midnight belongs to the same day in the chart and per-key ledger', async () => {
+  const db = app.kernel.ctx.db;
+  const id = randomUUID(),
+    upstream = randomUUID();
+  const midnight = Date.parse(utcMidnight(3));
+  const before = new Date(midnight - 1).toISOString().slice(0, 10);
+  const after = new Date(midnight).toISOString().slice(0, 10);
+  db.run(
+    "INSERT INTO openai_gateway_upstreams(id,user_id,name,encrypted_key,created_at,updated_at) VALUES(?,?,'midnight','stub',?,?)",
+    upstream,
+    secondAdmin.id,
+    midnight - 5000,
+    midnight - 5000,
+  );
+  db.run(
+    "INSERT INTO usage VALUES(?,?,'cross-midnight',10,5,15,'complete',?)",
+    id,
+    secondAdmin.id,
+    new Date(midnight + 1000).toISOString(),
+  );
+  db.run('INSERT INTO openai_gateway_metrics VALUES(?,?,?)', id, 3, 2000);
+  db.run(
+    `INSERT INTO openai_gateway_attempts(id,request_id,attempt_no,user_id,device_id,upstream_id,organization,project,model,endpoint,started_at,ended_at,status,cost_micros,cost_state,usage_id)
+    VALUES(?,?,1,?,'time-device',?,'','','cross-midnight','responses',?,?,'complete',5000,'estimated',?)`,
+    randomUUID(),
+    randomUUID(),
+    secondAdmin.id,
+    upstream,
+    midnight - 1000,
+    midnight + 1000,
+    id,
+  );
+  const window = async (day: string) => read(secondAdmin.cookie, '?from=' + day + '&until=' + day);
+  const start = await window(before);
+  assert.deepEqual(
+    [start.totals.calls, start.totals.totalTokens, start.daily[0].day, start.pool!.billing.costUsd],
+    [1, 15, before, 0.005],
+  );
+  assert.equal((await window(after)).totals.calls, 0);
+});
+
+test('explicit no-cache Responses and applicable service tiers settle from provider usage', async () => {
+  const { readGatewayCost } = await import('../src/features/openai-gateway/gateway-pricing');
+  const db = app.kernel.ctx.db,
+    at = Date.UTC(2026, 11, 16);
+  const usage = { input: 1000, cached: null, output: 10 };
+  const request = {
+    model: 'gpt-6.3-astra',
+    input: 'hello',
+    prompt_cache_options: { mode: 'explicit' },
+  };
+  const plain = readGatewayCost(db, owner.id, request, usage, at);
+  assert.deepEqual([plain.costMicros, plain.complete], [8400, true]);
+  const implicit = { ...request, prompt_cache_options: { mode: 'implicit' } };
+  assert.equal(readGatewayCost(db, owner.id, implicit, usage, at).complete, false);
+  const explicit = {
+    ...request,
+    input: [
+      {
+        role: 'developer',
+        content: [
+          { type: 'input_text', text: 'hello', prompt_cache_breakpoint: { mode: 'explicit' } },
+        ],
+      },
+    ],
+  };
+  assert.equal(readGatewayCost(db, owner.id, explicit, usage, at).complete, false);
+  const tierCost = (model: string, tier: string, when = at, input = 1000) =>
+    readGatewayCost(
+      db,
+      owner.id,
+      { model },
+      { input, cached: 200, output: 10, writeTotal: 100, tier },
+      when,
+    );
+  const standard = 700 * 2 + 200 * 0.1 + 100 * 2.5 + 10 * 10;
+  const endPromo = Date.parse('2027-03-01T08:00Z');
+  assert.equal(tierCost('gpt-6.2-sol', 'ultrafast', endPromo - 1).costMicros, standard * 3);
+  assert.equal(tierCost('gpt-6.2-sol', 'ultrafast', endPromo).costMicros, standard * 6);
+  assert.equal(
+    tierCost('gpt-6.2-sol', 'ultrafast', at, 300000).costMicros,
+    (299700 * 4 + 200 * 0.2 + 100 * 5 + 10 * 15) * 3,
+  );
+  assert.equal(tierCost('gpt-6.2-astra', 'ultrafast').costMicros, standard * 4 * 3);
+  assert.equal(tierCost('gpt-6.3-astra', 'ultrafast').costMicros, null);
+  assert.equal(tierCost('gpt-6.1-terra', 'fast').costMicros, standard);
+  assert.equal(tierCost('gpt-6.1-sol', 'flex').costMicros, standard / 2);
+  assert.equal(tierCost('gpt-6.2-sol', 'flex').costMicros, null);
 });
 
 test('price settings are scoped per administrator and the rate at dispatch survives a later edit', async () => {

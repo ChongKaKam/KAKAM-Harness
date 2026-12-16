@@ -82,7 +82,7 @@ function KeyReport({ pool, row }: { pool: Report; row: Report['keys'][number] })
           {count(row.calls)} 次尝试 · 成功 {percent(row.successRate)} · 缓存命中{' '}
           {percent(row.cacheRequestRate)} · {usd(row.costUsd)}
           {row.partialCalls + row.unknownCalls > 0 &&
-            ` · ${count(row.partialCalls + row.unknownCalls)} 笔待核对`}
+            ` · ${count(row.partialCalls + row.unknownCalls)} 次费用不完整`}
           {row.remainingBudgetUsd !== null && row.remainingBudgetUsd <= 0 && ' · 本月预算已用完'}
         </span>
       </summary>
@@ -110,7 +110,6 @@ function KeyReport({ pool, row }: { pool: Report; row: Report['keys'][number] })
               ['总 Token', count(row.totalTokens)],
               ['本地预估输入 Token', count(row.estimatedInputTokens)],
               ['本地计入费用', usd(row.costUsd)],
-              ['已人工核对', `${count(row.manualCalls)} 次`],
               ['完整 / 部分计价', `${count(row.pricedCalls)} / ${count(row.partialCalls)} 次`],
               [
                 '费用未知 / 未执行拒绝',
@@ -119,7 +118,7 @@ function KeyReport({ pool, row }: { pool: Report; row: Report['keys'][number] })
               ['本月已记费用', usd(row.monthCostUsd)],
               ['本月预算', row.budgetUsd === null ? '未设置' : usd(row.budgetUsd)],
               ['当前可用预算', usd(row.remainingBudgetUsd)],
-              ['预留金额', usd(row.reservedUsd)],
+              ['本月在途预留', usd(row.reservedUsd)],
               ['限流次数', count(row.rateLimited)],
               ['故障切换次数', count(row.failovers)],
               [
@@ -199,25 +198,27 @@ export function PoolReport({ pool }: { pool: Report }) {
       {pool.organizations.length > 0 && (pool.keys.length > 1 || pool.organizations.length > 1) && (
         <ReportTable
           name="按出站组织汇总"
-          headers={['组织', '使用的 Key', '已知项目', '尝试', '待核对', '区间费用（USD）']}
-          rows={pool.organizations.map((row) => ({
-            key: row.organization,
-            cells: [
-              row.organization || '组织未记录',
-              count(row.keys),
-              count(row.projects),
-              count(row.calls),
-              count(row.unreviewedCalls),
-              usd(row.costUsd),
-            ],
-          }))}
+          headers={['组织', '使用的 Key', '已知项目', '尝试', '费用不完整', '区间费用（USD）']}
+          rows={pool.organizations
+            .filter((row) => row.organization)
+            .map((row) => ({
+              key: row.organization,
+              cells: [
+                row.organization,
+                count(row.keys),
+                count(row.projects),
+                count(row.calls),
+                count(row.unreviewedCalls),
+                usd(row.costUsd),
+              ],
+            }))}
         />
       )}
       {pool.balances.length > 0 && (
         <div>
           <h3>组织余额</h3>
           <p className="small muted">
-            估算余额已扣除本地已知支出和预留金额。费用待核对的请求可能导致估算偏差。
+            估算余额扣除起算后的已记费用、在途预留和缺报风险金额。网关外消费和充值会造成偏差。
           </p>
           {pool.balances.map((org) => (
             <div className="gateway-org-balance" key={org.organization}>
@@ -234,8 +235,9 @@ export function PoolReport({ pool }: { pool: Report }) {
                   ['估算余额', usd(org.estimatedRemainingUsd)],
                   ['已确认余额', usd(org.balanceUsd)],
                   ['确认时间', new Date(org.confirmedAt).toLocaleString()],
-                  ['预留', usd(org.reservedUsd)],
-                  ['费用待核对', `${count(org.unknownCalls)} 次`],
+                  ['在途预留', usd(org.reservedUsd)],
+                  ['缺报风险金额', usd(org.uncertainUsd)],
+                  ['在途或费用不完整', `${count(org.unknownCalls)} 次`],
                 ]}
               />
             </div>

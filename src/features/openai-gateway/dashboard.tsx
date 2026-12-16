@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { AccountOverview } from './account-overview';
 import { Activity, Clock3, Database, Hash, RefreshCw } from 'lucide-react';
 import { api } from '../../client/api';
 import { usePatternColors } from '../../client/color-pattern';
@@ -129,7 +130,7 @@ function PeriodTrend({ daily, granularity }: Pick<GatewayDashboard, 'daily' | 'g
 
 function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<GatewayDashboard>>) {
   const colors = usePatternColors();
-  if (error)
+  if (error && !data)
     return (
       <div>
         <ErrorNote text={error} />
@@ -141,37 +142,52 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
   if (!data) return <Spinner />;
   const { totals, pool } = data;
   const billing = pool?.billing;
-  const summary = billing && (
-    <section className="panel gateway-billing-summary" aria-label="转发费用">
-      <dl className="gateway-key-metrics">
-        <div>
-          <dt>区间已记费用</dt>
-          <dd>{usd(billing.costUsd)}</dd>
-        </div>
-        <div>
-          <dt>区间待核对</dt>
-          <dd>{count(billing.unreviewedCalls)} 笔</dd>
-        </div>
-        <div>
-          <dt>本月预留</dt>
-          <dd>{usd(billing.reservedUsd)}</dd>
-        </div>
-        <div>
-          <dt>正在转发</dt>
-          <dd>{count(billing.pendingCalls)} 次</dd>
-        </div>
-      </dl>
-      <p className="small muted">
-        按出站时间汇总各 Key 的本地估算与人工核对金额（USD）。预留单列，未上报的费用不计入合计。
-      </p>
-    </section>
+  const summary = pool && billing && (
+    <>
+      {error && <ErrorNote text={'刷新失败，保留上次数据。' + error} />}
+      <section className="panel gateway-billing-summary" aria-label="转发费用">
+        <dl className="gateway-key-metrics">
+          <div>
+            <dt>区间已记费用</dt>
+            <dd>{usd(billing.costUsd)}</dd>
+          </div>
+          <div>
+            <dt>区间费用不完整</dt>
+            <dd>{count(billing.unreviewedCalls)} 笔</dd>
+          </div>
+          <div>
+            <dt>本月在途预留</dt>
+            <dd>{usd(billing.reservedUsd)}</dd>
+          </div>
+          <div>
+            <dt>正在转发</dt>
+            <dd>{count(billing.pendingCalls)} 次</dd>
+          </div>
+        </dl>
+        <p className="small muted">
+          根据上游返回的用量自动计价（USD）。缺报金额和在途预留不算作支出。可用月预算按 UTC
+          自然月计算，与 OpenAI 账户余额分开。
+        </p>
+        {pool.unattributedCalls > 0 && (
+          <p className="small muted">
+            区间内另有 {count(pool.unattributedCalls)} 次旧版调用未记录上游，仅计入用量统计。
+          </p>
+        )}
+        {pool.billing.uncertainUsd > 0 && (
+          <p className="small muted">
+            本月缺报部分的参考值取自原始预留，可能高于或低于实际消费。强制预算和组织额度会为此保留余量。
+          </p>
+        )}
+      </section>
+      <AccountOverview pool={pool} />
+    </>
   );
   if (!totals.calls)
     return (
       <>
         {summary}
         <Empty title="这段时间没有转发调用">
-          可以切换时间范围，或在开发机通过转发密钥发起调用后刷新。
+          试试更长的时间范围，或查看设备 Key 的接入记录。仍在转发的请求结束后自动计入区间。
         </Empty>
         {data.pool && <PoolReport pool={data.pool} />}
       </>
@@ -269,7 +285,7 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
 }
 
 export function GatewayDashboardPanel() {
-  const [range, setRange] = useState('7');
+  const [range, setRange] = useState('30');
   const [revision, setRevision] = useState(0);
   const [custom, setCustom] = useState<{ from: string; until: string }>();
   const today = new Date().toISOString().slice(0, 10);
@@ -282,6 +298,20 @@ export function GatewayDashboardPanel() {
   }
   const query =
     range === 'custom' ? custom && new URLSearchParams(custom).toString() : `days=${range}`;
+  useEffect(() => {
+    if (!query) return;
+    const refresh = () => {
+      if (!document.hidden) setRevision((n) => n + 1);
+    };
+    const timer = window.setInterval(refresh, 20_000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [query]);
   return (
     <div className="gateway-dashboard">
       <div className="gateway-dashboard-toolbar">
@@ -329,6 +359,7 @@ export function GatewayDashboardPanel() {
             </button>
           </form>
         )}
+        {query && <span className="small muted">每 20 秒自动刷新</span>}
         {query && (
           <button className="button" type="button" onClick={() => setRevision((n) => n + 1)}>
             <RefreshCw size={14} aria-hidden="true" /> 刷新

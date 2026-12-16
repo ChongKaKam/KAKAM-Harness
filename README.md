@@ -2,7 +2,7 @@
 
 基于真实 **Cordis 3.18.1** 引擎的个人 / 小型多用户 AI 工作区。KH-Kernel 在 Cordis 上负责 feature 装配、能力目录、核心能力保护和插件启停；每个 feature 将 `manifest`、`server`、`client` 放在一起。
 
-当前版本 v0.9.0 采用 **Node.js 24 + TypeScript + Express + React + Vite + SQLite**，可选 Memory 使用 **PostgreSQL/pgvector**。UI 参考提供的 KAKAM Demo、Notion 和 ChatGPT，适配桌面和手机。
+当前版本 v0.9.1 采用 **Node.js 24 + TypeScript + Express + React + Vite + SQLite**，可选 Memory 使用 **PostgreSQL/pgvector**。UI 参考提供的 KAKAM Demo、Notion 和 ChatGPT，适配桌面和手机。
 
 ## 开发者与模型入口
 
@@ -106,7 +106,21 @@ curl -fsSL https://drift.kakamlab.com/export-cc-switch.sh | bash
 
 脚本从本机连接文件读取设备密钥和地址，优先使用最近的 Drift 会话模型。在安装了 CC Switch 的电脑上打开输出的 HTML，点击「导入到 CC Switch」。生成的文件含本机设备密钥，按密钥保管。
 
-管理员从「统计 → 用量统计 → OpenAI 转发看板」或转发设置打开看板。顶部可返回转发设置，也可切回全部用量，两种统计视图各自保留当前筛选。可查看 24 小时、7/30/90 天或自选日期，按出站组织、上游 Key、模型和设备核对本地费用。未上报部分保留待核对，预留单列。官方账单与手工余额仍需按组织核对。[口径与示例](docs/OPENAI_GATEWAY_KEY_POOL_DESIGN.md#费用预留和余额)
+### 检查开发机接入
+
+在实际运行 Codex 的终端检查默认配置。下面的命令不会修改配置或调用模型。
+
+```bash
+curl -fsSL https://drift.kakamlab.com/install.sh | bash -s -- --check
+```
+
+- 默认检查读取当前 `CODEX_HOME` 下的默认提供方和活动配置档。临时命令行参数、项目覆盖和第三方代理可能改变实际路径。
+- 使用独立启动器时将 `--check` 换成 `--check-drift`。其他客户端可用 `--check-key` 在终端隐藏输入设备密钥。此项只检查输入的密钥，不能证明客户端已选用它。
+- 正式站返回设备短编号和当前路由状态。自建站点可在已配置设备认证的客户端请求 `GET /api/openai/v1/drift/status`。请勿把密钥写进命令、截图或日志。
+
+从「统计 → 用量统计 → OpenAI 转发看板」或转发设置打开看板，按设备短编号查最近接入、拦截和实际出站。默认看最近 30 天。区间为空时仍可查每把上游 Key 的最近 5 次转发、累计支出与本月预算。仅接入检查和模型列表不会产生模型费用。
+
+网关按实际出站和上游用量自动计价，缺报单列，无需逐笔审核。共用组织余额时只记录一份组织余额。未设置组织的独立 Key 可以在上游密钥池设置起算余额，之后按本网关的支出自动扣减。充值、网关外用量和上游价格变动可能使估算与官方账单有差异。[口径与示例](docs/OPENAI_GATEWAY_KEY_POOL_DESIGN.md#费用预留和余额)
 
 ## 聊天并发与再次生成
 

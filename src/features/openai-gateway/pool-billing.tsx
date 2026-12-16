@@ -1,13 +1,17 @@
 import { useState } from 'react';
-import { api, post } from '../../client/api';
+import { api } from '../../client/api';
 import { ErrorNote, Spinner, useLoad } from '../../client/components';
-import type { PoolReviewAttempt } from './pool-types';
 import type { GatewayPrice } from './pricing-types';
 import { usd } from './pool-format';
 import { poolAdminPath as base, fieldText as text, optionalNumber, EditDialog } from './pool-form';
 import './report-table.css';
 
-const tiers = { default: '标准', priority: 'Fast（Priority）', flex: 'Flex' };
+const tiers = {
+  default: '标准',
+  priority: 'Fast（Priority）',
+  flex: 'Flex',
+  ultrafast: 'Ultrafast',
+};
 
 export function PriceSettings() {
   const [open, setOpen] = useState(false);
@@ -205,124 +209,5 @@ function PriceDialog({
         ))}
       </div>
     </EditDialog>
-  );
-}
-
-export function ReviewSettings() {
-  const [open, setOpen] = useState(false);
-  const [offset, setOffset] = useState(0);
-  return (
-    <details className="gateway-pool-prices" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>核对未结费用</summary>
-      {open && <ReviewPage key={offset} offset={offset} setOffset={setOffset} />}
-    </details>
-  );
-}
-
-function ReviewPage({
-  offset,
-  setOffset,
-}: {
-  offset: number;
-  setOffset: (offset: number) => void;
-}) {
-  const limit = 20;
-  const { data, error, reload } = useLoad(
-    () =>
-      api<{ attempts: PoolReviewAttempt[]; total: number }>(
-        `${base}/reviews?offset=${offset}&limit=${limit}`,
-      ),
-    [offset],
-  );
-  const [selected, setSelected] = useState<PoolReviewAttempt>();
-  const [feedback, setFeedback] = useState('');
-  if (error)
-    return (
-      <>
-        <ErrorNote text={error} />
-        <button className="button" onClick={reload}>
-          重新加载待核对费用
-        </button>
-      </>
-    );
-  if (!data) return <Spinner />;
-  return (
-    <div className="gateway-pool-prices-content">
-      {feedback && (
-        <p className="small" role="status">
-          {feedback}
-        </p>
-      )}
-      <p className="small muted">
-        {data.total
-          ? `${data.total} 条转发记录缺少完整费用。确认金额后，网关会按该金额记账并释放这笔预留。`
-          : '当前没有待核对费用。'}
-      </p>
-      <ul className="gateway-pool-list">
-        {data.attempts.map((item) => (
-          <li key={item.id}>
-            <div>
-              <strong>{item.upstreamName}</strong> · {item.model}
-              <p className="small muted">
-                {new Date(item.endedAt).toLocaleString()} ·{' '}
-                {item.costState === 'unknown' ? '费用未知' : `部分估算 ${usd(item.estimatedUsd)}`} ·
-                预留 {usd(item.reservedUsd)}
-              </p>
-            </div>
-            <button className="button" onClick={() => setSelected(item)}>
-              核对
-            </button>
-          </li>
-        ))}
-      </ul>
-      {(offset > 0 || data.total > limit) && (
-        <div className="gateway-pool-actions">
-          <button
-            className="button"
-            disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - limit))}
-          >
-            上一页
-          </button>
-          <button
-            className="button"
-            disabled={offset + limit >= data.total}
-            onClick={() => setOffset(offset + limit)}
-          >
-            下一页
-          </button>
-        </div>
-      )}
-      {selected && (
-        <EditDialog
-          title="核对转发费用"
-          close={() => setSelected(undefined)}
-          submitLabel="确认入账"
-          saved={() => {
-            setFeedback('已确认费用并释放预留。');
-            if (data.attempts.length === 1 && offset > 0) setOffset(Math.max(0, offset - limit));
-            else reload();
-          }}
-          save={(form) =>
-            post(`${base}/reviews/${encodeURIComponent(selected.id)}`, {
-              amountUsd: Number(text(form, 'amount')),
-            })
-          }
-        >
-          <p className="small">
-            {selected.upstreamName} · {selected.model} ·{' '}
-            {new Date(selected.endedAt).toLocaleString()}
-          </p>
-          <p className="small muted">
-            本地估算 {usd(selected.estimatedUsd)}，当前预留 {usd(selected.reservedUsd)}
-            。请核对后输入这次请求的完整费用。确认无费用时可填 0。
-          </p>
-          <label>
-            确认费用（USD）
-            <input name="amount" type="number" min="0" step="0.000001" required />
-          </label>
-        </EditDialog>
-      )}
-    </div>
   );
 }

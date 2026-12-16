@@ -16,7 +16,9 @@ test('administrator saves an upstream key and installs or revokes a device key',
   });
   const deviceKey = 'dsk_' + 'a'.repeat(43);
   await page.route('**/api/admin/openai-gateway/pool', (route) =>
-    route.fulfill({ json: { upstreams: [], balances: [], balanceHistory: [], devices: [] } }),
+    route.fulfill({
+      json: { upstreams: [], balances: [], balanceHistory: [], devices: [], accounts: [] },
+    }),
   );
   let configured = false;
   let issued = false;
@@ -164,39 +166,23 @@ test('administrator manages a pool, calibrates a budget and binds a device', asy
   await expect(
     page.getByRole('rowheader', { name: `fixture-model-${info.project.name} / 标准` }),
   ).toBeVisible();
-  // A missing upstream billing report can be resolved, including a genuine zero fee.
-  let reviewed = false;
-  await page.route('**/api/admin/openai-gateway/reviews?*', (route) =>
-    route.fulfill({
-      json: reviewed
-        ? { attempts: [], total: 0 }
-        : {
-            attempts: [
-              {
-                id: 'review-fixture',
-                upstreamName: upstream,
-                model: 'fixture-model',
-                endedAt: Date.now(),
-                estimatedUsd: null,
-                reservedUsd: 0.1,
-                costState: 'unknown',
-              },
-            ],
-            total: 1,
-          },
-    }),
-  );
-  await page.route('**/api/admin/openai-gateway/reviews/review-fixture', (route) => {
-    expect(route.request().postDataJSON()).toEqual({ amountUsd: 0 });
-    reviewed = true;
-    return route.fulfill({ json: { ok: true } });
-  });
-  await page.getByText('核对未结费用', { exact: true }).click();
-  await page.getByRole('button', { name: '核对', exact: true }).click();
-  await dialog.getByLabel('确认费用（USD）').fill('0');
-  await dialog.getByRole('button', { name: '确认入账' }).click();
-  await expect(page.getByText('当前没有待核对费用。')).toBeVisible();
+  await expect(page.getByText('核对未结费用')).toHaveCount(0);
+  await expect(page.getByText('确认入账')).toHaveCount(0);
+  const independent = '独立上游 ' + info.project.name;
+  await page.getByRole('button', { name: '添加上游密钥' }).click();
+  await dialog.getByLabel('上游名称').fill(independent);
+  await dialog
+    .getByLabel('OpenAI 密钥', { exact: true })
+    .fill('fixture-distinct-' + info.project.name);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByRole('button', { name: `设置 ${independent} 的起算余额` }).click();
+  await dialog.getByLabel('起算余额（USD）').fill('34.56');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByText(/估算余额 \$34\.56/).first()).toBeVisible();
   await page.getByRole('link', { name: '查看转发看板' }).click();
+  await expect(page.getByRole('article', { name: independent + ' 的费用' })).toContainText(
+    '$34.56',
+  );
   const report = page.getByRole('region', { name: '上游密钥报表' });
   await expect(report.getByRole('heading', { name: organization })).toBeVisible();
   await expect(

@@ -31,15 +31,19 @@ from pathlib import Path
 args = sys.argv[1:]
 key = os.environ["FIXTURE_KEY"]
 assert not any(key in a for a in args), "device key exposed in curl arguments"
-assert args[-1] == os.environ["FIXTURE_URL"] + "/models"
+assert args[-1] == os.environ["FIXTURE_URL"] + os.environ.get("FIXTURE_ENDPOINT", "/models")
+assert args[0] == "-q" and "-L" not in args and "--location" not in args
 assert sys.stdin.read().strip() == "Authorization: Bearer " + key
 Path(os.environ["FIXTURE_PROBE"]).touch()
 models = os.environ.get("FIXTURE_MODELS", "gpt-5.4").split()
-print(json.dumps({"data":[{"id":name} for name in models]}) + "\\n" + os.environ["FIXTURE_HTTP"], end="")
+reply = {"data":[{"id":name} for name in models]}
+if os.environ.get("FIXTURE_ENDPOINT"):
+    reply = {"deviceRef":"ab121234", "upstreamRef":"abcd1010", "status":os.environ.get("FIXTURE_STATUS", "ready")}
+print(json.dumps(reply) + "\\n" + os.environ["FIXTURE_HTTP"], end="")
 """
 
 
-def piped_install(home, env, key_input, script=INSTALLER):
+def piped_install(home, env, key_input, script=INSTALLER, args=()):
     """Run the public shell via a pipe, enter the key only after tty echo is disabled."""
     pid, terminal = pty.fork()
     if pid == 0:
@@ -47,8 +51,8 @@ def piped_install(home, env, key_input, script=INSTALLER):
             os.chdir(home)
             curl = shutil.which("curl", path=os.defpath)
             os.execve("/bin/bash", ["bash", "-o", "pipefail", "-c",
-                                    '"$1" -fsSL "$2" | /bin/bash', "fixture",
-                                    curl, script.as_uri()], env)
+                                    '"$1" -fsSL "$2" | /bin/bash -s -- "${@:3}"', "fixture",
+                                    curl, script.as_uri(), *args], env)
         finally:
             os._exit(127)
     output = bytearray()
@@ -138,6 +142,56 @@ class TerminalInstaller(unittest.TestCase):
         self.assertTrue(self.probe.is_file())
         self.assertTrue(first_config == self.config.read_bytes())
         self.assertEqual(self.auth.read_bytes(), AUTH)
+
+    def run_check(self, option="--check"):
+        self.env["FIXTURE_ENDPOINT"] = "/drift/status"
+        before = self.config.read_bytes()
+        code, output = piped_install(self.home, self.env, KEY, args=(option,))
+        self.assertTrue(self.config.read_bytes() == before)
+        self.assertTrue(self.auth.read_bytes() == AUTH)
+        self.assertFalse(list(self.config_dir.glob("config.toml.drift-backup-*")))
+        return code, output
+
+    def test_check_skips_other_hosts_and_ignores_saved_keys_from_other_profiles(self):
+        self.config.write_text(PREFS + f'[model_providers.drift]\nbase_url = "{BASE_URL}"\n'
+                               f'experimental_bearer_token = "{KEY}"\n')
+        code, output = self.run_check()
+        self.assertNotEqual(code, 0)
+        self.assertIn("未指向 Drift", output)
+        self.assertFalse(self.probe.exists())
+
+    def test_check_active_profile_without_writes_or_upstream_generation(self):
+        self.config.write_text('profile="dev"\nmodel_provider="other"\n[profiles.dev]\n'
+                               'model_provider="drift"\n[model_providers.drift]\n'
+                               f'base_url="{BASE_URL}/"\nexperimental_bearer_token="{KEY}"\n')
+        code, output = self.run_check()
+        self.assertEqual(code, 0, output)
+        self.assertTrue(self.probe.exists())
+        self.assertIn("ab121234", output)
+        self.assertIn("abcd1010", output)
+        self.env["FIXTURE_STATUS"] = "exhausted"
+        code, output = self.run_check()
+        self.assertNotEqual(code, 0)
+        self.assertIn("额度耗尽", output)
+
+    def test_check_distinguishes_separate_launcher_from_default_and_custom_clients(self):
+        legacy = self.home / ".codex-drift"
+        legacy.mkdir()
+        (legacy / "connection").write_text(KEY + "\n" + BASE_URL + "\n")
+        code, output = self.run_check()
+        self.assertNotEqual(code, 0)
+        self.assertFalse(self.probe.exists())
+        code, output = self.run_check("--check-drift")
+        self.assertEqual(code, 0, output)
+        self.assertIn("ab121234", output)
+        (self.bin / "codex").unlink()
+        code, output = self.run_check("--check-key")
+        self.assertEqual(code, 0, output)
+        self.assertIn("ab121234", output)
+        self.env["FIXTURE_HTTP"] = "401"
+        code, output = self.run_check("--check-key")
+        self.assertNotEqual(code, 0)
+        self.assertIn("401", output)
 
     def test_select_available_astra_when_existing_model_is_unavailable(self):
         self.env["FIXTURE_MODELS"] = "gpt-6.2-sol gpt-6.3-astra-2026-12-10 gpt-6.3-astra"

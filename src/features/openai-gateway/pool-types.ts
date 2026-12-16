@@ -53,7 +53,34 @@ export interface PoolDevice {
   fixedUpstreamId: string | null;
 }
 
+export interface KeyAccount {
+  id: string;
+  name: string;
+  routeGroup: string;
+  organization: string;
+  project: string;
+  status: string;
+  lastUsedAt: number | null;
+  lifetimeCalls: number;
+  lifetimeCostUsd: number | null;
+  lifetimeIncompleteCalls: number;
+  monthCalls: number;
+  monthIncompleteCalls: number;
+  monthCostUsd: number | null;
+  budgetUsd: number | null;
+  budgetMode: PoolUpstream['budgetMode'];
+  remainingBudgetUsd: number | null;
+  pendingCalls: number;
+  reservedUsd: number;
+  uncertainUsd: number;
+  balanceUsd: number | null;
+  confirmedAt: number | null;
+  estimatedRemainingUsd: number | null;
+  balanceIncompleteCalls: number;
+}
+
 export interface GatewayPool {
+  accounts: KeyAccount[];
   upstreams: PoolUpstream[];
   balances: PoolBalancePolicySnapshot[];
   balanceHistory: PoolBalance[];

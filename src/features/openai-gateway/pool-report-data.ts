@@ -1,3 +1,5 @@
+import { monthStart, readKeyAccounts } from './key-accounts';
+import { readDeviceActivity, readRecentAttempts } from './device-activity';
 import { balanceStaleMs } from './pool-types';
 import type { Database } from '../../kernel/database';
 import type {
@@ -68,14 +70,24 @@ export function readPoolReport(
   );
   const failovers = new Map<string, number>();
   for (const r of reasons) failovers.set(r.id, (failovers.get(r.id) ?? 0) + r.calls);
-  const current = new Date(now);
-  const month = Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1);
+  const incompleteReasons = db.all<PoolReason>(
+    `${samples} SELECT upstream_id AS id,
+      COALESCE(error_code,CASE
+        WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 'usage_missing'
+        WHEN price_version IS NULL OR cost_micros IS NULL THEN 'price_unavailable'
+        ELSE 'partial_price' END) AS reason,
+      COUNT(*) AS calls FROM samples WHERE cost_state IN ('partial','unknown')
+      GROUP BY upstream_id,reason ORDER BY calls DESC,reason`,
+    ...range,
+  );
+  const month = monthStart(now);
   // Sum integer microdollars before conversion. Outstanding holds remain
   // distinct from spend, even for incomplete requests with a partial price.
   const billing = db.get<GatewayPoolReport['billing']>(
     `SELECT SUM(cost_micros) FILTER (WHERE started_at>=? AND started_at<? AND status!='pending')/1000000.0 AS costUsd,
        COUNT(*) FILTER (WHERE started_at>=? AND started_at<? AND cost_state IN ('partial','unknown')) AS unreviewedCalls,
-       COALESCE(SUM(reserved_micros) FILTER (WHERE started_at>=?),0)/1000000.0 AS reservedUsd,
+       COALESCE(SUM(reserved_micros) FILTER (WHERE started_at>=? AND status='pending'),0)/1000000.0 AS reservedUsd,
+       COALESCE(SUM(reserved_micros) FILTER (WHERE started_at>=? AND status!='pending'),0)/1000000.0 AS uncertainUsd,
        COUNT(*) FILTER (WHERE status='pending') AS pendingCalls
      FROM openai_gateway_attempts WHERE user_id=? AND (started_at>=? OR status='pending')`,
     since,
@@ -83,67 +95,37 @@ export function readPoolReport(
     since,
     until,
     month,
+    month,
     userId,
     Math.min(since, month),
   )!;
-  const keys = db
-    .all<
-      Pick<
-        PoolKeyReport,
-        | 'id'
-        | 'name'
-        | 'organization'
-        | 'project'
-        | 'routeGroup'
-        | 'status'
-        | 'monthCostUsd'
-        | 'budgetUsd'
-        | 'remainingBudgetUsd'
-        | 'reservedUsd'
-        | 'lastUsedAt'
-      >
-    >(
-      `SELECT k.id,k.name,k.organization,k.project,k.route_group AS routeGroup,CASE WHEN k.enabled=0 THEN 'disabled' WHEN k.state='cooldown' AND k.cooldown_until<=? THEN 'ready' ELSE k.state END AS status,
-      k.budget_micros/1000000.0 AS budgetUsd,
-      SUM(a.cost_micros) FILTER (WHERE a.started_at>=?)/1000000.0 AS monthCostUsd,
-      (k.budget_micros-COALESCE(SUM(COALESCE(a.cost_micros,0)+a.reserved_micros) FILTER (WHERE a.started_at>=?),0))/1000000.0 AS remainingBudgetUsd,
-      COALESCE(SUM(a.reserved_micros) FILTER (WHERE a.started_at>=?),0)/1000000.0 AS reservedUsd,
-      MAX(a.started_at) AS lastUsedAt FROM openai_gateway_upstreams k
-      LEFT JOIN openai_gateway_attempts a ON a.upstream_id=k.id AND a.user_id=k.user_id
-      WHERE k.user_id=? GROUP BY k.id ORDER BY k.created_at,k.id`,
-      now,
-      month,
-      month,
-      month,
-      userId,
-    )
-    .map((k) => ({
-      calls: 0,
-      succeeded: 0,
-      failed: 0,
-      cancelled: 0,
-      estimatedInputTokens: null,
-      manualCalls: 0,
-      pricedCalls: 0,
-      partialCalls: 0,
-      unknownCalls: 0,
-      rejectedCalls: 0,
-      cacheHits: 0,
-      cacheSamples: 0,
-      cacheRequestRate: null,
-      cacheHitRate: null,
-      successRate: null,
-      inputTokens: null,
-      outputTokens: null,
-      totalTokens: null,
-      cachedInputTokens: null,
-      averageDurationMs: null,
-      costUsd: null,
-      rateLimited: 0,
-      ...byKey.get(k.id),
-      ...k,
-      failovers: failovers.get(k.id) ?? 0,
-    }));
+  const keys = readKeyAccounts(db, userId, now).map((k) => ({
+    calls: 0,
+    succeeded: 0,
+    failed: 0,
+    cancelled: 0,
+    estimatedInputTokens: null,
+    manualCalls: 0,
+    pricedCalls: 0,
+    partialCalls: 0,
+    unknownCalls: 0,
+    rejectedCalls: 0,
+    cacheHits: 0,
+    cacheSamples: 0,
+    cacheRequestRate: null,
+    cacheHitRate: null,
+    successRate: null,
+    inputTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    cachedInputTokens: null,
+    averageDurationMs: null,
+    costUsd: null,
+    rateLimited: 0,
+    ...byKey.get(k.id),
+    ...k,
+    failovers: failovers.get(k.id) ?? 0,
+  }));
   const daily = db.all<PoolDailyReport>(
     `${samples} SELECT upstream_id AS id,${hourly ? "strftime('%Y-%m-%d %H:00',started_at/1000,'unixepoch')" : "date(started_at/1000,'unixepoch')"} AS day,
     ${aggregates},${cacheRatio} FROM samples GROUP BY upstream_id,day ORDER BY day`,
@@ -182,7 +164,8 @@ export function readPoolReport(
   >(
     `SELECT b.organization,COALESCE(p.pause_when_stale,0) AS pauseWhenStale,b.confirmed_at AS confirmedAt,b.balance_micros/1000000.0 AS balanceUsd,
     (b.balance_micros-COALESCE(SUM(COALESCE(a.cost_micros,0)+a.reserved_micros),0))/1000000.0 AS estimatedRemainingUsd,
-    COALESCE(SUM(a.reserved_micros),0)/1000000.0 AS reservedUsd,
+    COALESCE(SUM(a.reserved_micros) FILTER (WHERE a.status='pending'),0)/1000000.0 AS reservedUsd,
+    COALESCE(SUM(a.reserved_micros) FILTER (WHERE a.status!='pending'),0)/1000000.0 AS uncertainUsd,
     COUNT(a.id) FILTER (WHERE a.cost_state IN ('partial','unknown','pending')) AS unknownCalls
     FROM openai_gateway_balances b LEFT JOIN openai_gateway_balance_policies p ON p.user_id=b.user_id AND p.organization=b.organization
     LEFT JOIN openai_gateway_attempts a ON a.user_id=b.user_id AND a.organization=b.organization
@@ -197,6 +180,9 @@ export function readPoolReport(
     organizations,
     models,
     devices,
+    deviceActivity: readDeviceActivity(db, userId, since, until),
+    recentAttempts: readRecentAttempts(db, userId),
+    incompleteReasons,
     daily,
     balances: balances.map((b) => ({
       ...b,

@@ -1,10 +1,10 @@
 import { useState, type ReactNode } from 'react';
 import { api, patch, post } from '../../client/api';
 import { ErrorNote } from '../../client/components';
-import type { GatewayPool, PoolDevice, PoolUpstream } from './pool-types';
+import type { GatewayPool, PoolDevice, PoolUpstream, KeyAccount } from './pool-types';
 import { poolAdminPath as base, fieldText as text, optionalNumber, EditDialog } from './pool-form';
-import { PriceSettings, ReviewSettings } from './pool-billing';
-import { statusLabel, usd } from './pool-format';
+import { PriceSettings } from './pool-billing';
+import { cost, count, statusLabel, usd } from './pool-format';
 
 function UpstreamDialog({
   current,
@@ -76,6 +76,11 @@ function UpstreamDialog({
           required={!current}
         />
       </label>
+      {current && (
+        <p className="small muted">
+          替换密钥会沿用该条目的历史费用和月预算，独立余额需要重新设置。需要分开计费时，请添加新上游。
+        </p>
+      )}
       <div className="gateway-pool-pair">
         <label>
           OpenAI 组织 ID
@@ -187,6 +192,73 @@ function UpstreamDialog({
           </select>
         </label>
       </div>
+    </EditDialog>
+  );
+}
+
+function KeyBalanceDialog({
+  account,
+  close,
+  saved,
+}: {
+  account: KeyAccount;
+  close: () => void;
+  saved: () => void;
+}) {
+  const [clear, setClear] = useState(false);
+  return (
+    <EditDialog
+      title={`${account.name} 的起算余额`}
+      close={close}
+      saved={saved}
+      save={(form) =>
+        api(`${base}/upstreams/${account.id}/balance`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            balanceUsd: clear ? null : Number(text(form, 'amount')),
+            ...(!clear &&
+              text(form, 'confirmedAt') && {
+                confirmedAt: new Date(text(form, 'confirmedAt')).getTime(),
+              }),
+          }),
+        })
+      }
+    >
+      <p className="small muted">
+        适用于独立计费的 Key。填一次余额，之后自动扣减经此网关产生的费用和在途预留，跨月保留。多把
+        Key 共用额度时，请填写组织 ID 并记录组织余额。
+      </p>
+      {account.confirmedAt !== null && (
+        <>
+          <p className="small">
+            上次记录 {usd(account.balanceUsd)} · {new Date(account.confirmedAt).toLocaleString()} ·
+            当前估算 {usd(account.estimatedRemainingUsd)}
+          </p>
+          <label className="gateway-pool-check">
+            <input
+              type="checkbox"
+              checked={clear}
+              onChange={(event) => setClear(event.target.checked)}
+            />
+            停止跟踪独立余额，保留费用记录
+          </label>
+        </>
+      )}
+      {!clear && (
+        <>
+          <label>
+            起算余额（USD）
+            <input name="amount" type="number" step="0.000001" min="0" max="1000000000" required />
+          </label>
+          <label>
+            起算时间（本地时间）
+            <input type="datetime-local" name="confirmedAt" />
+          </label>
+          <p className="small muted">
+            留空从保存时间开始计算。余额仅供估算，不改变路由或月预算限制。更换密钥或修改组织、项目后需要重新设置。
+          </p>
+        </>
+      )}
     </EditDialog>
   );
 }
@@ -345,6 +417,8 @@ export function PoolSettings({
 }) {
   const [editing, setEditing] = useState<PoolUpstream | 'new'>();
   const [balance, setBalance] = useState<string>();
+  const [standalone, setStandalone] = useState<KeyAccount>();
+  const accounts = new Map(pool.accounts?.map((a) => [a.id, a]));
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
   const [recovering, setRecovering] = useState<string>();
@@ -373,52 +447,84 @@ export function PoolSettings({
         </div>
         {pool.upstreams.length ? (
           <ul className="gateway-pool-list">
-            {pool.upstreams.map((row) => (
-              <li key={row.id}>
-                <div>
-                  <strong>{row.name}</strong>{' '}
-                  <span className="small muted">
-                    {statusLabel(row.enabled ? row.state : 'disabled')}
-                  </span>
-                  <p className="small muted">
-                    <code>{row.maskedKey}</code> ·{' '}
-                    {row.legacyOnly ? '旧设备专用' : `路由组 ${row.routeGroup}`} · 权重 {row.weight}
-                  </p>
-                  <p className="small muted">
-                    {[row.organization, row.project, row.region].filter(Boolean).join(' / ') ||
-                      '归属未填写'}{' '}
-                    ·{' '}
-                    {row.monthlyBudgetUsd === null
-                      ? '无月预算'
-                      : `月预算 ${usd(row.monthlyBudgetUsd)}（${row.budgetMode === 'enforce' ? '停止分配' : '仅提醒'}）`}
-                  </p>
-                  {row.cooldownUntil !== null && row.state === 'cooldown' && (
+            {pool.upstreams.map((row) => {
+              const account = accounts.get(row.id);
+              return (
+                <li key={row.id}>
+                  <div>
+                    <strong>{row.name}</strong>{' '}
+                    <span className="small muted">
+                      {statusLabel(row.enabled ? row.state : 'disabled')}
+                    </span>
                     <p className="small muted">
-                      冷却至 {new Date(row.cooldownUntil).toLocaleString()}
+                      <code>{row.maskedKey}</code> · #{row.id.slice(0, 8)} ·{' '}
+                      {row.legacyOnly ? '旧设备专用' : `路由组 ${row.routeGroup}`} · 权重{' '}
+                      {row.weight}
                     </p>
-                  )}
-                </div>
-                <div className="gateway-pool-actions">
-                  <button
-                    className="button"
-                    aria-label={`编辑 ${row.name}`}
-                    onClick={() => setEditing(row)}
-                  >
-                    编辑
-                  </button>
-                  {row.state !== 'ready' && (
+                    <p className="small muted">
+                      {[row.organization, row.project, row.region].filter(Boolean).join(' / ') ||
+                        '归属未填写'}{' '}
+                      ·{' '}
+                      {row.monthlyBudgetUsd === null
+                        ? '无月预算'
+                        : `月预算 ${usd(row.monthlyBudgetUsd)}（${row.budgetMode === 'enforce' ? '停止分配' : '仅提醒'}）`}
+                    </p>
+                    {account && (
+                      <>
+                        <p className="small">
+                          本月已计 {cost(account.monthCalls, account.monthCostUsd)}
+                          {account.remainingBudgetUsd !== null &&
+                            ` · 剩余预算 ${usd(account.remainingBudgetUsd)}`}
+                          {account.estimatedRemainingUsd !== null &&
+                            ` · 估算余额 ${usd(account.estimatedRemainingUsd)}`}
+                        </p>
+                        <p className="small muted">
+                          累计 {count(account.lifetimeCalls)} 次 ·{' '}
+                          {cost(account.lifetimeCalls, account.lifetimeCostUsd)}
+                          {account.lifetimeIncompleteCalls > 0 &&
+                            ` · ${count(account.lifetimeIncompleteCalls)} 次费用不完整`}
+                          {account.lastUsedAt &&
+                            ` · 最近出站 ${new Date(account.lastUsedAt).toLocaleString()}`}
+                        </p>
+                      </>
+                    )}
+                    {row.cooldownUntil !== null && row.state === 'cooldown' && (
+                      <p className="small muted">
+                        冷却至 {new Date(row.cooldownUntil).toLocaleString()}
+                      </p>
+                    )}
+                  </div>
+                  <div className="gateway-pool-actions">
                     <button
                       className="button"
-                      disabled={!!recovering}
-                      aria-label={`恢复 ${row.name}`}
-                      onClick={() => void recover(row)}
+                      aria-label={`编辑 ${row.name}`}
+                      onClick={() => setEditing(row)}
                     >
-                      恢复路由
+                      编辑
                     </button>
-                  )}
-                </div>
-              </li>
-            ))}
+                    {account && !row.organization && (
+                      <button
+                        className="button"
+                        aria-label={`设置 ${row.name} 的起算余额`}
+                        onClick={() => setStandalone(account)}
+                      >
+                        {account.balanceUsd === null ? '设置起算余额' : '更新起算余额'}
+                      </button>
+                    )}
+                    {row.state !== 'ready' && (
+                      <button
+                        className="button"
+                        disabled={!!recovering}
+                        aria-label={`恢复 ${row.name}`}
+                        onClick={() => void recover(row)}
+                      >
+                        恢复路由
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         ) : (
           children
@@ -476,7 +582,7 @@ export function PoolSettings({
             </ul>
           </details>
         )}
-        <ReviewSettings />
+
         <PriceSettings />
       </section>
       {editing && (
@@ -489,6 +595,13 @@ export function PoolSettings({
             setError('');
           }}
           close={() => setEditing(undefined)}
+        />
+      )}
+      {standalone && (
+        <KeyBalanceDialog
+          account={standalone}
+          saved={reload}
+          close={() => setStandalone(undefined)}
         />
       )}
       {balance !== undefined && (

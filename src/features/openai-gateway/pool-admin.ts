@@ -6,6 +6,7 @@ import type { SecretVault } from '../../kernel/crypto';
 import type { Database } from '../../kernel/database';
 import { HttpError } from '../../kernel/http';
 import { readJSON } from './proxy-response';
+import { readKeyAccounts } from './key-accounts';
 import type {
   GatewayPool,
   PoolBalance,
@@ -210,6 +211,8 @@ export function rotateUpstream(
 ) {
   const row = ownedUpstream(db, owner, id);
   preventDuplicate(db, vault, owner, key, id);
+  if (readCredential(vault, row.encrypted_key) !== key)
+    db.run('DELETE FROM openai_gateway_key_balances WHERE user_id=? AND upstream_id=?', owner, id);
   db.run(
     `UPDATE openai_gateway_upstreams SET encrypted_key=?,state='ready',state_reason=NULL,
     cooldown_until=NULL,updated_at=? WHERE user_id=? AND id=?`,
@@ -352,7 +355,8 @@ export function createPoolAdminRouter(ctx: Context, vault: SecretVault) {
          FROM openai_gateway_balance_history h WHERE user_id=?) WHERE rn<=5 ORDER BY confirmed_at DESC,organization`,
       owner,
     );
-    res.json({ upstreams, balances, balanceHistory, devices } satisfies GatewayPool);
+    const accounts = readKeyAccounts(db, owner, Date.now());
+    res.json({ upstreams, balances, balanceHistory, devices, accounts } satisfies GatewayPool);
   });
   router.post('/upstreams', (req, res) => {
     const input = settings.parse(req.body);
@@ -444,6 +448,12 @@ export function createPoolAdminRouter(ctx: Context, vault: SecretVault) {
       const organization = input.organization ?? row.organization;
       const project = input.project ?? row.project;
       const moved = organization !== row.organization || project !== row.project;
+      if (moved)
+        db.run(
+          'DELETE FROM openai_gateway_key_balances WHERE user_id=? AND upstream_id=?',
+          owner,
+          id,
+        );
       if (
         moved &&
         !input.apiKey &&
@@ -476,6 +486,37 @@ export function createPoolAdminRouter(ctx: Context, vault: SecretVault) {
   router.post('/upstreams/:id/test', async (req, res) => {
     const row = ownedUpstream(db, req.user!.id, z.uuid().parse(req.params.id));
     res.json({ models: await probe(vault, row) });
+  });
+  // A standalone starting balance is a planning aid. It cannot change the
+  // routing policy, reset a quota refusal or debit a shared organization twice.
+  router.put('/upstreams/:id/balance', (req, res) => {
+    const owner = req.user!.id;
+    const id = z.uuid().parse(req.params.id);
+    const { balanceUsd, confirmedAt = Date.now() } = z
+      .strictObject({
+        balanceUsd: dollars.nullable(),
+        confirmedAt: z.number().int().min(0).max(Date.now()).optional(),
+      })
+      .parse(req.body);
+    const row = ownedUpstream(db, owner, id);
+    if (row.organization) throw new HttpError(409, '请为同一组织记录一份共享余额');
+    if (balanceUsd === null)
+      db.run(
+        'DELETE FROM openai_gateway_key_balances WHERE user_id=? AND upstream_id=?',
+        owner,
+        id,
+      );
+    else
+      db.run(
+        `INSERT INTO openai_gateway_key_balances(user_id,upstream_id,balance_micros,confirmed_at)
+        VALUES(?,?,?,?) ON CONFLICT(user_id,upstream_id) DO UPDATE SET
+        balance_micros=excluded.balance_micros,confirmed_at=excluded.confirmed_at`,
+        owner,
+        id,
+        Math.round(balanceUsd * 1e6),
+        confirmedAt,
+      );
+    res.json({ ok: true });
   });
   router.put('/balances', (req, res) => {
     const {

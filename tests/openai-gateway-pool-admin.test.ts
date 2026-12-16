@@ -91,6 +91,9 @@ test('pool settings, manual balances and reviewed attempts respect owner, scope 
     b = await add(owner, 'second'),
     other = await add(second, 'foreign');
   const path = '/upstreams/' + a;
+  assert.equal((await req(second, path + '/balance', 'PUT', { balanceUsd: 20 })).status, 404);
+  assert.equal((await req(member, path + '/balance', 'PUT', { balanceUsd: 20 })).status, 403);
+  assert.equal((await req(owner, path + '/balance', 'PUT', { balanceUsd: 20 })).status, 409);
   assert.equal(
     (await req(owner, '/upstreams', 'POST', { name: 'duplicate', apiKey: 'fixture-secret-first' }))
       .status,

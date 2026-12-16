@@ -5,9 +5,14 @@ set -eu
 umask 077
 
 configure_drift() {
-  command -v codex >/dev/null || { echo '请先安装 Codex CLI，再运行本命令。' >&2; return 1; }
+  if [[ $# == 0 ]]; then
+    command -v codex >/dev/null || { echo '请先安装 Codex CLI，再运行本命令。' >&2; return 1; }
+  elif [[ $# != 1 || ! "$1" =~ ^--check(-key|-drift)?$ ]]; then
+    echo '用法：bash install.sh [--check | --check-key | --check-drift]' >&2
+    return 2
+  fi
   command -v python3 >/dev/null || { echo '请先安装 Python 3.11 或更新版本。' >&2; return 1; }
-  python3 - <<'DRIFT_PYTHON'
+  python3 - "$@" <<'DRIFT_PYTHON'
 from contextlib import contextmanager
 import fcntl
 import getpass
@@ -66,11 +71,10 @@ def ask_key(saved):
     return key
 
 
-def list_models(key):
-    print("正在验证设备 Key…", flush=True)
+def request(key, endpoint):
     reply = subprocess.run(
         ["curl", "-q", "--silent", "--show-error", "--max-time", "20", "--proto", "=https",
-         "-H", "@-", "--write-out", "\n%{http_code}", BASE + "/models"],
+         "-H", "@-", "--write-out", "\n%{http_code}", BASE + endpoint],
         input=("Authorization: Bearer " + key + "\n").encode(), capture_output=True,
     )
     body, _, status = reply.stdout.rpartition(b"\n")
@@ -78,7 +82,14 @@ def list_models(key):
         fail("连接 Drift 失败，请检查网络后重试。")
     if status != b"200":
         code = status.decode() if re.fullmatch(rb"[0-9]{3}", status) else "异常"
-        fail("模型列表验证失败（HTTP " + code + "），请检查设备 Key 和转发设置。")
+        action = "模型列表验证" if endpoint == "/models" else "接入检查"
+        fail(action + "失败（HTTP " + code + "），请检查设备 Key 和转发设置。")
+    return body
+
+
+def list_models(key):
+    print("正在验证设备 Key…", flush=True)
+    body = request(key, "/models")
     try:
         return [m["id"] for m in json.loads(body)["data"]
                 if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].isprintable() and m["id"]]
@@ -187,7 +198,51 @@ def read_config(path):
         return None
 
 
+def check(option):
+    if option == "--check-key":
+        key = ask_key("")
+    elif option == "--check-drift":
+        connection = Path.home() / ".codex-drift" / "connection"
+        if not connection.is_file() or connection.is_symlink():
+            fail("未找到独立启动器的连接配置。")
+        values = connection.read_text().splitlines()
+        if len(values) != 2 or values[1] != BASE:
+            fail("独立启动器未指向 Drift 正式站，未发送请求。")
+        key = values[0]
+    else:
+        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        config = tomllib.loads((read_config(root / "config.toml") or b"").decode("utf-8"))
+        profile = config.get("profiles", {}).get(config.get("profile"), {})
+        provider = profile.get("model_provider", config.get("model_provider", "openai"))
+        entry = config.get("model_providers", {}).get(provider, {})
+        if entry.get("base_url", "").rstrip("/") != BASE:
+            fail("Codex 默认配置未指向 Drift 正式站，未发送请求。独立启动器用 --check-drift，其他客户端可用 --check-key。")
+        if entry.get("supports_websockets"):
+            print("当前配置开启了 WebSocket，请确认客户端使用 Responses HTTP 流式转发。")
+        key = (os.environ.get(entry["env_key"], "") if entry.get("env_key")
+               else entry.get("experimental_bearer_token", ""))
+    if not isinstance(key, str) or not KEY.fullmatch(key):
+        fail("没有读到可用的 Drift 设备 Key，未发送请求。可用 --check-key 单独检查。")
+    result = json.loads(request(key, "/drift/status"))
+    device = result.get("deviceRef")
+    upstream = result.get("upstreamRef")
+    if not all(isinstance(ref, str) and re.fullmatch(r"[a-f0-9]{8}", ref)
+               for ref in ([device] if upstream is None else [device, upstream])):
+        fail("无法识别 Drift 检查回执。")
+    route = "自动路由" if upstream is None else "固定上游 #" + upstream
+    print("已到达 Drift · 设备 #" + device + " · " + route, flush=True)
+    status = result.get("status")
+    if status != "ready":
+        reasons = dict(exhausted="上游额度耗尽", disabled="上游已停用", invalid="上游密钥失效",
+                       budget="可用预算或组织余额不足", cooldown="上游限流冷却中",
+                       unreadable_credential="无法读取上游密钥")
+        fail(reasons.get(status, "没有可用上游") + "，请在转发设置中查看此设备的路由。")
+    print("本地路由可用。检查未调用模型，不验证上游余额。可在转发看板按设备编号查看实际出站。")
+
+
 def main():
+    if len(sys.argv) > 1:
+        return check(sys.argv[1])
     root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
     path = root / "config.toml"
     print("Drift Space · 配置 Codex CLI\n将使用 " + str(path), flush=True)
@@ -258,4 +313,4 @@ except OSError as error:
 DRIFT_PYTHON
 }
 
-configure_drift
+configure_drift "$@"

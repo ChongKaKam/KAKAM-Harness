@@ -8,6 +8,9 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { createApp } from '../src/server/app';
 import { estimateGatewayReservation } from '../src/features/openai-gateway/gateway-pricing';
+import type { GatewayPoolReport } from '../src/features/openai-gateway/dashboard-types';
+import { gatewayDeadline } from '../src/features/openai-gateway/proxy';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const direct = globalThis.fetch;
 const model = 'gpt-pool-test';
@@ -132,6 +135,343 @@ function attempts(deviceId: string) {
     http_status: number | null;
   }>('SELECT * FROM openai_gateway_attempts WHERE device_id=? ORDER BY rowid', deviceId);
 }
+
+async function report(days = 7): Promise<GatewayPoolReport> {
+  return (await (await request(admin + '/dashboard?days=' + days, { cookie })).json()).pool;
+}
+
+test('device re-pinning, idle devices and out-of-range calls remain visible on their actual upstream', async () => {
+  const { generate, keys, routeGroup, deviceId } = await fixture({}, {});
+  const pin = (fixedUpstreamId: string) =>
+    request(
+      admin + '/keys/' + deviceId + '/route',
+      { cookie },
+      { routeGroup, fixedUpstreamId },
+      'PATCH',
+    );
+  respond = completed;
+  assert.equal((await pin(keys[0].id)).status, 200);
+  const first = await generate();
+  assert.equal(first.status, 200);
+  const older = Date.now() - 15 * 86400000;
+  app.kernel.ctx.db.run(
+    'UPDATE openai_gateway_attempts SET started_at=?,ended_at=? WHERE device_id=?',
+    older,
+    older,
+    deviceId,
+  );
+  app.kernel.ctx.db.run(
+    'UPDATE usage SET created_at=? WHERE id IN (SELECT usage_id FROM openai_gateway_attempts WHERE device_id=?)',
+    new Date(older).toISOString(),
+    deviceId,
+  );
+  assert.equal((await pin(keys[1].id)).status, 200);
+  const idle = routeGroup + '-idle';
+  assert.equal(
+    (
+      await request(
+        admin + '/keys',
+        { cookie },
+        { name: idle, routeGroup, fixedUpstreamId: keys[0].id },
+      )
+    ).status,
+    201,
+  );
+  const before = await report();
+  const old = before.keys.find((k) => k.id === keys[0].id)!;
+  assert.deepEqual(
+    [old.calls, old.costUsd, old.lifetimeCalls, old.lifetimeCostUsd, old.lastUsedAt],
+    [0, null, 1, 0.00028, older],
+  );
+  const previous = before.deviceActivity.find((d) => d.id === deviceId)!;
+  assert.deepEqual(
+    [
+      previous.fixedUpstreamId,
+      previous.lastUpstreamId,
+      previous.lastDispatchAt,
+      previous.calls,
+      previous.lifetimeCalls,
+    ],
+    [keys[1].id, keys[0].id, older, 0, 1],
+  );
+  assert.equal(before.deviceActivity.find((d) => d.name === idle)?.lifetimeCalls, 0);
+  const second = await generate();
+  assert.equal(second.status, 200);
+  const after = await report(30);
+  const device = after.deviceActivity.find((d) => d.id === deviceId)!;
+  assert.deepEqual([device.lastUpstreamId, device.calls, device.costUsd], [keys[1].id, 2, 0.00056]);
+  assert.deepEqual(
+    keys.map((k) => after.keys.find((v) => v.id === k.id)?.costUsd),
+    [0.00028, 0.00028],
+  );
+  const recent = after.recentAttempts.filter((row) => row.deviceId === deviceId);
+  assert.deepEqual(
+    recent.map((r) => [r.upstreamId, r.costUsd, r.totalTokens, r.requestId]),
+    [
+      [keys[1].id, 0.00028, 110, second.headers.get('x-drift-request-id')],
+      [keys[0].id, 0.00028, 110, first.headers.get('x-drift-request-id')],
+    ],
+  );
+});
+
+test('the local status receipt and preflight refusals are visible without creating usage or contacting OpenAI', async () => {
+  const { auth, keys, generate, deviceId, routeGroup } = await fixture({});
+  const fixedUpstreamId = keys[0].id;
+  assert.equal(
+    (
+      await request(
+        admin + '/keys/' + deviceId + '/route',
+        { cookie },
+        { routeGroup, fixedUpstreamId },
+        'PATCH',
+      )
+    ).status,
+    200,
+  );
+  const start = calls.length;
+  const check = '/openai/v1/drift/status';
+  assert.equal((await request(check, { cookie })).status, 401);
+  const response = await request(check, auth);
+  assert.equal(response.status, 200);
+  const receipt = await response.json();
+  assert.deepEqual(receipt, {
+    deviceRef: deviceId.slice(0, 8),
+    upstreamRef: fixedUpstreamId.slice(0, 8),
+    status: 'ready',
+  });
+  const activity = async () => (await report()).deviceActivity.find((d) => d.id === deviceId)!;
+  assert.ok((await activity()).checkedAt);
+  const malformed = await direct(base + '/api/openai/v1/responses', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: '{[invalid',
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal((await activity()).blockReason, 'invalid_body');
+  const wrongType = await direct(base + '/api/openai/v1/responses', {
+    method: 'POST',
+    headers: auth,
+    body: 'text',
+  });
+  assert.equal(wrongType.status, 415);
+  assert.equal((await activity()).blockReason, 'invalid_content_type');
+  const sensitive = 'do-not-store-' + randomUUID();
+  assert.equal((await generate({}, { ...body, input: sensitive, store: true })).status, 400);
+  assert.equal((await activity()).blockReason, 'invalid_request');
+  assert.equal((await request('/openai/v1/responses/compact', auth, body)).status, 404);
+  assert.equal((await activity()).blockReason, 'unsupported_endpoint');
+  app.kernel.ctx.db.run(
+    "UPDATE openai_gateway_upstreams SET state='exhausted' WHERE id=?",
+    fixedUpstreamId,
+  );
+  assert.equal((await (await request(check, auth)).json()).status, 'exhausted');
+  assert.equal((await generate()).status, 503);
+  const row = await activity();
+  assert.ok(row.blockedAt);
+  assert.deepEqual(
+    [row.blockReason, row.blockStatus, row.lastDispatchAt, row.lifetimeCalls],
+    ['exhausted', 503, null, 0],
+  );
+  assert.equal(calls.length, start);
+  assert.equal(attempts(deviceId).length, 0);
+  const stored = JSON.stringify(
+    app.kernel.ctx.db.all(
+      'SELECT * FROM openai_gateway_device_activity WHERE device_id=?',
+      deviceId,
+    ),
+  );
+  for (const secret of [sensitive, auth.authorization.slice(7), keys[0].apiKey])
+    assert.ok(!stored.includes(secret));
+  assert.equal((await request(admin + '/keys/' + deviceId, { cookie }, {}, 'DELETE')).status, 200);
+  assert.equal((await request(check, auth)).status, 401);
+  assert.equal(await activity(), undefined);
+  assert.equal(
+    app.kernel.ctx.db.all(
+      'SELECT * FROM openai_gateway_device_activity WHERE device_id=?',
+      deviceId,
+    ).length,
+    0,
+  );
+});
+
+test('only live work reserves a warning budget, missing usage is separate and paid calls settle automatically', async () => {
+  const { keys, generate, deviceId } = await fixture({ monthlyBudgetUsd: 1 });
+  const summary = async () => (await report()).keys.find((k) => k.id === keys[0].id)!;
+  let notify!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>((resolve) => {
+    notify = resolve;
+  });
+  const release = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  respond = async () => {
+    notify();
+    await release;
+    throw new Error('disconnected');
+  };
+  const running = generate();
+  await started;
+  try {
+    const pending = await summary();
+    assert.equal(pending.pendingCalls, 1);
+    assert.ok(pending.reservedUsd > 0);
+    assert.equal(pending.lifetimeCostUsd, null);
+  } finally {
+    finish();
+    await running;
+  }
+  const missing = await summary();
+  assert.deepEqual(
+    [
+      missing.reservedUsd,
+      missing.pendingCalls,
+      missing.monthIncompleteCalls,
+      missing.monthCostUsd,
+      missing.remainingBudgetUsd,
+    ],
+    [0, 0, 1, null, 1],
+  );
+  assert.ok(missing.uncertainUsd > 0);
+  assert.equal(attempts(deviceId)[0].cost_micros, null);
+  respond = completed;
+  assert.equal((await generate()).status, 200);
+  const settled = await summary();
+  assert.deepEqual(
+    [settled.costUsd, settled.lifetimeCostUsd, settled.remainingBudgetUsd, settled.reservedUsd],
+    [0.00028, 0.00028, 0.99972, 0],
+  );
+});
+
+test('an explicit initial SSE quota rejection releases the hold without replaying the request', async () => {
+  const { generate, deviceId } = await fixture({}, {});
+  respond = () =>
+    new Response('data: {"type":"error","code":"credit_balance_exhausted"}\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  const result = await generate({}, { ...body, stream: true });
+  await result.text();
+  assert.deepEqual(
+    attempts(deviceId).map((row) => [
+      row.status,
+      row.cost_state,
+      row.cost_micros,
+      row.reserved_micros,
+    ]),
+    [['error', 'rejected', 0, 0]],
+  );
+});
+
+test('upstream progress renews the idle deadline but cannot bypass the absolute cap or restart a stopped timer', async () => {
+  const idle = gatewayDeadline(250, 1600);
+  const active = gatewayDeadline(250, 800);
+  const stopped = gatewayDeadline(100, 200);
+  stopped.stop();
+  const heartbeat = setInterval(active.progress, 40);
+  try {
+    await delay(465);
+    assert.equal(idle.signal.aborted, true);
+    assert.equal(active.signal.aborted, false);
+    assert.equal(stopped.signal.aborted, false);
+    await delay(450);
+    assert.equal(active.signal.aborted, true);
+    assert.equal(active.signal.reason.status, 504);
+  } finally {
+    clearInterval(heartbeat);
+    idle.stop();
+    active.stop();
+  }
+});
+
+test('receipt and cost persist even if cancelling a completed SSE reader never resolves', async () => {
+  const { deviceId, generate } = await fixture({});
+  let unblock!: () => void;
+  const cleanup = new Promise<void>((resolve) => {
+    unblock = resolve;
+  });
+  respond = () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const data = JSON.stringify({
+            type: 'response.completed',
+            response: { status: 'completed', usage, model },
+          });
+          controller.enqueue(new TextEncoder().encode('data: ' + data + '\n\n'));
+        },
+        cancel() {
+          return cleanup;
+        },
+      }),
+      { headers: { 'content-type': 'text/event-stream' } },
+    );
+  try {
+    const result = await generate({}, { ...body, stream: true });
+    await result.text();
+    assert.deepEqual(
+      attempts(deviceId).map((a) => [a.cost_state, a.cost_micros]),
+      [['estimated', 280]],
+    );
+  } finally {
+    unblock();
+  }
+});
+
+test('an independent key balance follows dispatches across months without absorbing other keys or scope changes', async () => {
+  const { keys, routeGroup, deviceId, generate } = await fixture({}, {});
+  const path = admin + '/upstreams/' + keys[0].id;
+  const balance = (value: number | null, confirmedAt?: number) =>
+    request(path + '/balance', { cookie }, { balanceUsd: value, confirmedAt }, 'PUT');
+  const account = async () => (await report()).keys.find((k) => k.id === keys[0].id)!;
+  assert.equal((await balance(10, Date.now() + 60_000)).status, 400);
+  assert.equal((await balance(10, Date.now() - 65 * 86400000)).status, 200);
+  respond = completed;
+  for (const k of keys) {
+    assert.equal(
+      (
+        await request(
+          admin + '/keys/' + deviceId + '/route',
+          { cookie },
+          { routeGroup, fixedUpstreamId: k.id },
+          'PATCH',
+        )
+      ).status,
+      200,
+    );
+    assert.equal((await generate()).status, 200);
+  }
+  const older = Date.now() - 40 * 86400000;
+  app.kernel.ctx.db.run(
+    'UPDATE openai_gateway_attempts SET started_at=?,ended_at=? WHERE upstream_id=?',
+    older,
+    older,
+    keys[0].id,
+  );
+  const settled = await account();
+  assert.deepEqual(
+    [settled.balanceUsd, settled.estimatedRemainingUsd, settled.monthCostUsd],
+    [10, 9.99972, null],
+  );
+  assert.equal((await balance(3)).status, 200);
+  assert.equal((await account()).estimatedRemainingUsd, 3);
+  assert.equal((await balance(null)).status, 200);
+  assert.equal((await account()).estimatedRemainingUsd, null);
+  assert.equal((await balance(10)).status, 200);
+  assert.equal(
+    (await request(path, { cookie }, { apiKey: 'fixture-replacement-' + routeGroup }, 'PATCH'))
+      .status,
+    200,
+  );
+  assert.equal((await account()).estimatedRemainingUsd, null);
+  assert.equal((await account()).lifetimeCostUsd, 0.00028);
+  assert.equal((await balance(6)).status, 200);
+  assert.equal(
+    (await request(path, { cookie }, { organization: 'org-shared' }, 'PATCH')).status,
+    200,
+  );
+  assert.equal((await balance(10)).status, 409);
+  assert.equal((await account()).estimatedRemainingUsd, null);
+});
 
 test('sticky sessions retain the upstream, distribute new conversations and keep cache parameters and scope private', async () => {
   const { keys, generate, deviceId } = await fixture({ weight: 2 }, {});

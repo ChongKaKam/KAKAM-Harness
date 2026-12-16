@@ -1,4 +1,4 @@
-export type GatewayTier = 'default' | 'priority' | 'flex';
+export type GatewayTier = 'default' | 'priority' | 'flex' | 'ultrafast';
 
 export interface GatewayPrice {
   id: string;

@@ -9,6 +9,8 @@ export interface RelayResult {
   usage: EmbeddingUsage | null;
   cachedInputTokens: number | null;
   providerError?: string;
+  initialRejection?: boolean;
+  onProgress?: () => void;
   endedAt?: number;
   terminal?: boolean;
   searchCallIds?: Set<string>;
@@ -71,6 +73,20 @@ function observe(payload: Record<string, any>, result: RelayResult) {
   ) {
     const code = payload.error?.code ?? payload.response?.error?.code ?? payload.code;
     if (upstreamCodes.has(code)) result.providerError = code;
+    // A bare error as the first data event may be an HTTP 200 quota refusal.
+    // A started generation (even one with no measured tokens) is never treated as free.
+    const response = payload.response ?? payload;
+    result.initialRejection =
+      !result.details &&
+      !result.usage &&
+      !response.usage &&
+      !payload.usage &&
+      !response.choices &&
+      !response.item &&
+      !response.delta &&
+      (!response.output || (Array.isArray(response.output) && !response.output.length)) &&
+      !response.created_at &&
+      !response.id;
   }
   const reported = payload.response?.usage ?? payload.usage;
   const cached =
@@ -118,7 +134,7 @@ function observe(payload: Record<string, any>, result: RelayResult) {
   }
 }
 
-export async function readJSON(response: Response) {
+export async function readJSON(response: Response, onProgress?: () => void) {
   if (!response.body) throw new HttpError(502, 'OpenAI returned an empty response.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -128,6 +144,7 @@ export async function readJSON(response: Response) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (value.byteLength) onProgress?.();
       length += value.length;
       if (length > maxPayload) throw new HttpError(502, 'OpenAI response exceeded the size limit.');
       text += decoder.decode(value, { stream: true });
@@ -137,7 +154,7 @@ export async function readJSON(response: Response) {
       throw new HttpError(502, 'OpenAI returned invalid JSON.');
     return payload as Record<string, any>;
   } finally {
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -173,6 +190,7 @@ async function streamResponse(
     for (;;) {
       const { value, done } = await reader.read();
       signal.throwIfAborted();
+      if (value?.byteLength) result.onProgress?.();
       const searchFrom = Math.max(0, buffer.length - 3);
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       // Large terminal events can span many network chunks. Search only the new bytes
@@ -261,7 +279,8 @@ async function streamResponse(
   } finally {
     // The terminal event or stream failure precedes releasing the upstream reader.
     result.endedAt ??= performance.now();
-    await reader.cancel().catch(() => {});
+    // Reader cleanup can stall after a terminal frame. The ledger must not depend on it.
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -284,7 +303,7 @@ export async function readFailure(
     response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json'
   ) {
     try {
-      const payload = await readJSON(response);
+      const payload = await readJSON(response, result.onProgress);
       observe(payload, result);
       beforeGeneration =
         !!payload.error &&
@@ -347,7 +366,7 @@ export async function relayResponse(
     await response.body?.cancel().catch(() => {});
     throw new HttpError(502, 'OpenAI returned an unsupported response type.');
   }
-  const payload = await readJSON(response);
+  const payload = await readJSON(response, result.onProgress);
   observe(payload, result);
   if (payload.error || payload.status === 'failed')
     throw new HttpError(502, 'OpenAI could not complete the request.');

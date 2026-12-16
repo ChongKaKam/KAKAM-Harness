@@ -9,6 +9,7 @@ import { HttpError } from '../../kernel/http';
 import { estimateGatewayReservation, readGatewayCost } from './gateway-pricing';
 import type { RelayResult, UpstreamFailure } from './proxy-response';
 import { balanceStaleMs } from './pool-types';
+import { monthStart } from './key-accounts';
 
 export type GatewayBody = Record<string, unknown> & { model: string };
 interface Boundary {
@@ -43,6 +44,7 @@ export class PoolUnavailable extends HttpError {
   constructor(
     message: string,
     readonly retryAt?: number,
+    readonly reason = 'route_unavailable',
   ) {
     super(retryAt ? 429 : 503, message);
   }
@@ -103,12 +105,11 @@ function relatedBindings(db: Database, device: GatewayDevice, route: SessionRout
 }
 
 function candidates(db: Database, device: GatewayDevice, now: number) {
-  const date = new Date(now);
-  const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
   return db.all<PoolKey>(
     `WITH charges AS (
        SELECT a.upstream_id,COALESCE(NULLIF(a.organization,''),k.organization) AS organization,
-         a.cost_micros,a.reserved_micros,a.status
+         a.cost_micros,CASE WHEN a.status='pending' OR (k.budget_mode='enforce' AND k.budget_micros IS NOT NULL)
+           THEN a.reserved_micros ELSE 0 END AS reserved_micros,a.status
        FROM openai_gateway_attempts a JOIN openai_gateway_upstreams k
          ON k.id=a.upstream_id AND k.user_id=a.user_id AND k.route_group=?
        WHERE a.user_id=? AND a.started_at>=?
@@ -136,7 +137,7 @@ function candidates(db: Database, device: GatewayDevice, now: number) {
        ORDER BY u.created_at,u.id`,
     device.routeGroup,
     device.userId,
-    monthStart,
+    monthStart(now),
     now - balanceStaleMs,
     device.userId,
     device.userId,
@@ -172,11 +173,27 @@ function readyKeys(db: Database, device: GatewayDevice, keys: PoolKey[], now: nu
     return false;
   });
   if (!ready.length && Number.isFinite(earliest))
-    throw new PoolUnavailable('OpenAI temporarily rate-limited available upstream keys.', earliest);
-  if (!ready.length)
+    throw new PoolUnavailable(
+      'OpenAI temporarily rate-limited available upstream keys.',
+      earliest,
+      'cooldown',
+    );
+  if (!ready.length) {
+    const enabled = keys.filter((k) => k.enabled);
     throw new PoolUnavailable(
       'No enabled upstream key with available quota in this device route group.',
+      undefined,
+      !keys.length
+        ? 'route_unavailable'
+        : !enabled.length
+          ? 'disabled'
+          : enabled.every((k) => k.state === 'exhausted')
+            ? 'exhausted'
+            : enabled.every((k) => k.state === 'invalid')
+              ? 'invalid'
+              : 'route_unavailable',
     );
+  }
   return ready;
 }
 
@@ -364,6 +381,8 @@ export function reserveAttempt(
     if (!eligible.length)
       throw new PoolUnavailable(
         'No upstream key has sufficient local budget or a bounded estimate for this request.',
+        undefined,
+        'budget',
       );
     const key =
       (binding && binding.expires_at > now && eligible.find((k) => k.id === binding.id)) ||
@@ -607,6 +626,9 @@ export function settleAttempt(
     const rejected =
       !result.usage &&
       (errorCode === 'unreadable_credential' ||
+        (httpStatus === 200 &&
+          result.initialRejection &&
+          quotaCodes.has(result.providerError ?? '')) ||
         (failure?.beforeGeneration &&
           [400, 401, 402, 403, 404, 413, 422, 429].includes(failure.status)));
     const cost = rejected
