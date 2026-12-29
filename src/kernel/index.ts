@@ -48,6 +48,7 @@ export class KHKernel {
   async register(
     manifest: FeatureManifest,
     server: { name: string; inject: string[]; apply(ctx: Context): void | Promise<void> },
+    enabledByDefault = true,
   ) {
     if (this.features.has(manifest.id)) throw new Error(`Duplicate feature: ${manifest.id}`);
     this.features.set(manifest.id, { manifest, server });
@@ -55,7 +56,8 @@ export class KHKernel {
       'SELECT value FROM settings WHERE key=?',
       `feature:${manifest.id}`,
     );
-    if (manifest.kind === 'core' || saved?.value !== 'false') await this.toggle(manifest.id, true);
+    if (manifest.kind === 'core' || (saved ? saved.value !== 'false' : enabledByDefault))
+      await this.toggle(manifest.id, true);
   }
   toggle(id: string, enabled: boolean): Promise<void> {
     const task = this.transition.then(() => this.applyToggle(id, enabled));

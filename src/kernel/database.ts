@@ -781,6 +781,48 @@ export class Database extends Service {
         .exec(`UPDATE openai_gateway_keys SET legacy_encrypted_key=NULL WHERE legacy_encrypted_key IS NOT NULL;
         DELETE FROM openai_gateway_config;`);
     });
+    this.transaction(() => {
+      this.connection.exec(`
+        CREATE TABLE IF NOT EXISTS production_projects (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          archived INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_production_projects_owner ON production_projects(user_id,updated_at);
+        CREATE TABLE IF NOT EXISTS codex_threads (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL, project_id TEXT NOT NULL,
+          remote_id TEXT UNIQUE, title TEXT NOT NULL, updated_at TEXT NOT NULL,
+          UNIQUE(user_id,id),
+          FOREIGN KEY(user_id,project_id) REFERENCES production_projects(user_id,id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_codex_project_threads ON codex_threads(user_id,project_id,updated_at);
+        CREATE TABLE IF NOT EXISTS codex_turns (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+          request_id TEXT NOT NULL, prompt TEXT NOT NULL, requested_model TEXT, model TEXT,
+          response TEXT NOT NULL DEFAULT '', activity TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL CHECK(status IN ('running','completed','interrupted','failed')),
+          error TEXT, created_at TEXT NOT NULL,
+          UNIQUE(user_id,request_id),
+          FOREIGN KEY(user_id,thread_id) REFERENCES codex_threads(user_id,id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_codex_history ON codex_turns(user_id,thread_id,created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_codex_active ON codex_turns(thread_id) WHERE status='running';
+      `);
+      if (
+        !this.all<{ name: string }>('PRAGMA table_info(production_artifacts)').some(
+          (column) => column.name === 'project_id',
+        )
+      )
+        this.connection.exec(
+          'ALTER TABLE production_artifacts ADD COLUMN project_id TEXT REFERENCES production_projects(id) ON DELETE SET NULL',
+        );
+      this.connection.exec(
+        'CREATE INDEX IF NOT EXISTS idx_project_artifacts ON production_artifacts(user_id,project_id) WHERE project_id IS NOT NULL',
+      );
+    });
     ctx.on('dispose', () => this.connection.close());
   }
   all<T>(sql: string, ...params: SQLInputValue[]): T[] {

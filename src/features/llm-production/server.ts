@@ -65,7 +65,11 @@ export const server = {
       router.get(`${base}/spaces`, (req, res) => res.json(ctx.production.spaces(req.user!.id)));
       router.get(`${base}/artifacts`, (req, res) => {
         const filter = z
-          .object({ conversationId: id.optional(), groupId: id.optional() })
+          .object({
+            conversationId: id.optional(),
+            groupId: id.optional(),
+            projectId: id.optional(),
+          })
           .parse(req.query);
         res.json(ctx.production.list(req.user!.id, filter));
       });

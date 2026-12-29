@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { DEFAULT_MAX_CONCURRENT_CHATS } from '../features/chat/limits';
 import { readMemoryConfig, type MemoryDatabaseOptions } from '../kernel/memory-config';
+import { readCodexConfig, type CodexConfig } from '../features/codex-web/config';
 export interface Config {
   port: number;
   host: string;
@@ -11,6 +12,7 @@ export interface Config {
   trustProxy: number;
   clientDir?: string;
   maxConcurrentChats?: number;
+  codexWeb?: CodexConfig;
   memoryDatabaseUrl?: string;
   memoryNamespace?: string;
   memoryDatabaseOptions?: MemoryDatabaseOptions;
@@ -44,6 +46,7 @@ export function readConfig(): Config {
     trustProxy: e.TRUST_PROXY,
     clientDir: 'dist/client',
     maxConcurrentChats: e.MAX_CONCURRENT_CHATS,
+    codexWeb: readCodexConfig(process.env),
     memoryDatabaseUrl: memory.databaseUrl,
     memoryNamespace: memory.namespace,
     memoryDatabaseOptions: memory.databaseOptions,

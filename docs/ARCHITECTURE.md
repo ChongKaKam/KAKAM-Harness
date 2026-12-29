@@ -10,13 +10,14 @@ flowchart TD
     App --> Kernel[KH-Kernel]
     Kernel --> Engine[Cordis Context / Service / inject / effect]
     Engine --> Core[Core: auth users models extensions chat usage preferences]
-    Engine --> Plugins[Plugin: prompts relay search context-manager memory]
+    Engine --> Plugins[Plugin: prompts relay codex-web search context-manager memory]
     UI[React Web Shell + Client Registry] --> HTTP[Express /api + 已验证 Request.user]
     HTTP --> Routes[HttpService / 活动 Router 列表]
     Routes --> Core
     Routes --> Plugins
     Core --> DB[SQLite / WAL]
     Plugins --> DB
+    Plugins --> Codex[Codex Web / Monitor App Server]
     Plugins --> MemoryDB[Memory: 独立 PostgreSQL / pgvector]
     Core --> AR[Adapter Registry]
     AR --> OA[OpenAI Compatible Adapter]
@@ -31,7 +32,7 @@ Cordis 固定在 `3.18.1` 稳定版；不依赖 `latest` 的候选版本。启�
 
 ## 装配和运行路径
 
-服务端入口 [`server/main.ts`](../src/server/main.ts) 读取配置并调用 `createApp(config)`。后者创建 Kernel，按 auth → users → models → openai-gateway → extensions → llm-production → search → chat → usage → prompts → relay → preferences → context-manager → memory 注册，再启动 Context。Kernel 先安装 Database、HttpService、AdapterRegistry 和 OpenAI 兼容、Anthropic Messages、Gemini Interactions、Jev Adapter。新增 feature 需要显式导入和 `kernel.register()`，没有目录自动发现。
+服务端入口 [`server/main.ts`](../src/server/main.ts) 读取配置并调用 `createApp(config)`。后者创建 Kernel，按 auth → users → models → openai-gateway → extensions → llm-production → search → chat → usage → prompts → relay → codex-web → preferences → context-manager → memory 注册，再启动 Context。Kernel 先安装 Database、HttpService、AdapterRegistry 和 OpenAI 兼容、Anthropic Messages、Gemini Interactions、Jev Adapter。新增 feature 需要显式导入和 `kernel.register()`，没有目录自动发现。
 
 浏览器 API 先经过全局 HTTP / Origin / JSON 校验，再从 Cookie 解析 `req.user`，最后进入活动 Router。开发机转发与[中转 CLI](FEATURES.md#中转-cli-权限)在各自的 Router 验证独立 Bearer 凭据。中转凭据的用户范围仅存在于本次响应的 `res.locals.relayOwner`，不授予网页身份、其他 API 或管理能力。Kernel 负责装配与启停，并不是每个业务 HTTP 请求都调用一次的分发器。`HttpService.register()` 返回移除 Router 的函数；它是路由卸载能立即生效的关键。
 
@@ -50,6 +51,7 @@ Cordis 固定在 `3.18.1` 稳定版；不依赖 `latest` 的候选版本。启�
 | `usage`           | core   | 真实用量记录、汇总与活动数据                                           | 统计                                 |
 | `preferences`     | core   | 明暗模式、Color Pattern、Chatbot 头像                                  | 通用设置                             |
 | `prompts`         | plugin | Skill 管理、版本与参考文件、简介模型、聊天载入                         | 工作区                               |
+| `codex-web`       | plugin | [原生 Codex 会话、项目和文件交换](CODEX_WEB.md)                        | 工作区，仅指定管理员                 |
 | `relay`           | plugin | 私有 Markdown 与附件中转、独立到期和持久化                             | 工作区                               |
 | `context-manager` | plugin | 历史压缩、上下文快照、节点摘要与 LLM hand-off                          | 回复抽屉 / 设置                      |
 | `memory`          | plugin | 三层记忆、pgvector 召回、LLM 抽取 / Remember、长期纳入、策略配置和 API | 工作区与设置；上下文抽屉展示实际注入 |
@@ -75,7 +77,9 @@ Models 的管理页受管理员限制，但已授权模型列表 API 向普通�
 
 Core 和可选插件都按 feature 组织；“core”指平台启动必须具备且不允许在 UI 停用的 feature，区别于 Cordis 引擎自身。
 
-注册与启停通过 Kernel 的 promise 链串行化，重复启用不会重复装配作用域。`settings` 保留启停状态，新插件无历史记录时启用；停用不删除数据，也不从前端 bundle 删除代码。没有沙箱隔离，只有可信的构建期模块与可释放的运行作用域。
+注册与启停通过 Kernel 的 promise 链串行化，重复启用不会重复装配作用域。`settings` 保留启停状态，无历史记录时使用注册默认值。未配置的 Codex Web 默认为停用，其他插件默认启用。停用不删除数据，也不从前端 bundle 删除代码。没有沙箱隔离，只有可信的构建期模块与可释放的运行作用域。
+
+[Codex Web](CODEX_WEB.md) 的 WebSocket、审批与 SSE 生命周期由插件管理。它与普通聊天分开保存和计数。Drift 只持有服务接入凭据，Monitor 管理 ChatGPT 登录和服务能力。工作卷与原生会话需单独备份。
 
 ## 安全与持久化
 

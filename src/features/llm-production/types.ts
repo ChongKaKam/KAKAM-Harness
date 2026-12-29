@@ -36,6 +36,7 @@ export interface ProductionArtifact {
   conversationId: string | null;
   messageId: string | null;
   groupId: string | null;
+  projectId?: string | null;
   publishedGroupIds?: string[];
   spaceName: string;
   deliveryItemId?: string | null;
@@ -43,7 +44,7 @@ export interface ProductionArtifact {
 
 export interface ProductionSpace {
   id: string;
-  kind: 'conversation' | 'group' | 'orphan';
+  kind: 'conversation' | 'group' | 'orphan' | 'project';
   name: string;
   artifactCount: number;
   size: number;

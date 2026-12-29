@@ -216,6 +216,10 @@ OpenAI 转发改动使用 `./node_modules/.bin/tsx --test tests/openai-gateway*.
 
 Embedding 的针对性回归使用 `npx tsx --test tests/embedding.test.ts tests/model-diagnostics.test.ts`，包含部分真实用量、无用量、维度、乱序 / 重复 index、无效与零向量、模型授权和旧模型类型迁移。所有请求都指向本地 mock，数据库使用临时目录。Memory 集成验证使用隔离的 PostgreSQL/pgvector，不能将开发或生产连接地址用作测试夹具；具体环境和用例见 [策略开发指南](MEMORY_AGENTS.md#验证)。
 
+## Codex Web 验证
+
+执行 `./node_modules/.bin/tsx --test tests/codex-web.test.ts` 检查服务身份、原生对话、SSE、审批、文件与插件启停。构建后运行 `./node_modules/.bin/playwright test tests/e2e/codex-web.spec.ts`。测试使用回环 WebSocket、临时 SQLite 和临时工作目录，无需真实订阅。修改文件桥接或迁移时选择对应的 relay、llm-production 或 kernel 回归。部署和协议见 [Codex Web](CODEX_WEB.md)。
+
 ## 产物空间验证
 
 空间、生成工具和 API 的主要契约在 [LLM Production](LLM_PRODUCTION.md)。llm-production 核心复用模型授权和聊天工具循环，文档生成依赖安装在生产依赖中；PDF 的中文字体随依赖提供，部署无需额外下载字体。产物字节随 SQLite 数据目录备份。

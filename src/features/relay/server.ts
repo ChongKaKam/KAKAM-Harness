@@ -6,6 +6,7 @@ import { HttpError } from '../../kernel/http';
 import { RelayAttachmentFiles } from './attachment-files';
 import { relayKeyRouter, transferAccess, webOnly } from './cli-keys';
 import { RelayStore } from './store';
+import { RelayTransfer } from './transfer';
 import { relayLimits } from './types';
 export { manifest } from './manifest';
 
@@ -59,6 +60,7 @@ export function createRelayFeature(dataDir: string) {
     apply(ctx: Context) {
       const store = new RelayStore(ctx.db);
       const files = new RelayAttachmentFiles(dataDir, store);
+      ctx.plugin(RelayTransfer, { store, files });
       const router = Router();
       router.use('/relay', transferAccess(ctx.db));
       router.get('/relay', (req, res) => {

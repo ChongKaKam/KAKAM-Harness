@@ -32,6 +32,8 @@ docs: document commit and deployment workflow
 
 部署会重建并重启容器，正在生成的模型回复会中断；选择合适时间执行。浏览器离开不断流只适用于服务进程仍在运行的情况。**部署前备份必须完成，部署后以健康检查和公开域名验证为准。**
 
+启用 [Codex Web](CODEX_WEB.md) 时，将 `compose.codex-web.yaml` 保留在当前组合末尾，下文的基础组合示例同步追加该文件。检查网关网络和现有工作卷子目录。备份需另含 Monitor 管理的 Codex 账户、会话和工作卷。上线后用指定账户刷新 Codex Web 的连接状态，不自动提交推理请求。
+
 ### 1. 本地与远端预检
 
 确认待部署提交已经推送到 GitHub `main`，记下 `git rev-parse HEAD` 的完整 SHA。通过 SSH 只读检查远端：
@@ -82,7 +84,7 @@ docker volume inspect kakam-harness_kakam-data --format '{{.Name}}'
 
 ### 3. 拉取指定提交并部署
 
-共享 Memory 同一次预检、备份和部署始终使用 `COMPOSE_FILE=compose.yaml:compose.memory-shared.yaml`，保留项目名、SQLite 卷、分配的库 / schema 和 namespace；本地可选数据库使用 `compose.yaml:compose.memory.yaml` 并保留 Memory 卷。不要混合或省略当前 overlay。`deploy.sh` 构建后先运行应用账号的集中迁移，启动后执行只读检查；基础健康检查不能代替 `/api/health/memory`。首次接入需先由管理员分配身份并安装扩展；可执行步骤见 [数据库接入](MEMORY_DATABASE.md#发布与验收)。
+同一次预检、备份和部署使用相同的完整 Compose 组合。共享 Memory 以 `compose.yaml:compose.memory-shared.yaml` 为基础，保留项目名、SQLite 卷、分配的库 / schema 和 namespace。本地可选数据库以 `compose.yaml:compose.memory.yaml` 为基础并保留 Memory 卷。启用 Codex Web 时还要追加 `compose.codex-web.yaml`。不要混合或省略当前 overlay。`deploy.sh` 构建后先运行应用账号的集中迁移，启动后执行只读检查；基础健康检查不能代替 `/api/health/memory`。首次接入需先由管理员分配身份并安装扩展；可执行步骤见 [数据库接入](MEMORY_DATABASE.md#发布与验收)。
 
 在同一远端仓库目录，将占位符替换为本地已推送的**完整** SHA。以下块会在拉取到别的提交、`.env` 改变或部署失败时停止。正常更新使用快进拉取，不改 Compose 项目名和卷名。
 

@@ -11,6 +11,7 @@ import {
   FolderOpen,
   Inbox,
   KeyRound,
+  SquareTerminal,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { ExtensionsPage } from '../features/extensions/client';
@@ -32,6 +33,8 @@ import { PromptsPage } from '../features/prompts/client';
 import { PromptsSettings } from '../features/prompts/settings';
 import { RelayPage } from '../features/relay/client';
 import { manifest as relay } from '../features/relay/manifest';
+import { manifest as codexWeb } from '../features/codex-web/manifest';
+import { CodexWebPage } from '../features/codex-web/client';
 import { ContextManagerSettings } from '../features/context-manager/client';
 import { MemoryPage, MemorySettingsPage } from '../features/memory/client';
 import { manifest as memory } from '../features/memory/manifest';
@@ -111,6 +114,7 @@ export const clientFeatures: ClientFeature[] = [
     settingsComponent: MemorySettingsPage,
   },
   { placement: 'workspace', manifest: relay, icon: Inbox, component: RelayPage },
+  { placement: 'workspace', manifest: codexWeb, icon: SquareTerminal, component: CodexWebPage },
   { placement: 'statistics', manifest: usage, icon: ChartNoAxesCombined, component: UsagePage },
   { placement: 'settings', manifest: models, icon: Layers, component: ModelsPage },
   {

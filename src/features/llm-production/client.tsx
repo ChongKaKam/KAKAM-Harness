@@ -34,6 +34,7 @@ interface ConversationSpace {
 
 type OpenSpace =
   | { kind: 'conversation'; space: ConversationSpace; groupFilter?: string }
+  | { kind: 'project'; id: string; name: string }
   | { kind: 'group'; group: ConversationGroup };
 
 const typeOptions = [
@@ -55,6 +56,7 @@ function conversationSpaces(
   const sources = new Map(conversations.map((conversation) => [conversation.id, conversation]));
   const spaces = new Map<string, ConversationSpace>();
   for (const artifact of artifacts) {
+    if (artifact.projectId) continue;
     const source = artifact.conversationId ? sources.get(artifact.conversationId) : undefined;
     if (scope !== 'all') {
       const included =
@@ -88,7 +90,7 @@ export function ProductionPage() {
 }
 
 function ProductionPageContent() {
-  const { navigate } = useWorkspace();
+  const { navigate, features } = useWorkspace();
   const colors = usePatternColors();
   const [scope, setScope] = useState('all');
   const [search, setSearch] = useState('');
@@ -140,10 +142,32 @@ function ProductionPageContent() {
         : right.updatedAt.localeCompare(left.updatedAt) || left.key.localeCompare(right.key),
     );
   const group = data?.groups.find((item) => item.id === scope);
+  const projects = new Map<string, { name: string; count: number }>();
+  if (scope === 'all')
+    for (const file of data?.files.artifacts ?? []) {
+      if (
+        !file.projectId ||
+        (type !== 'all' && productionCategory(file) !== type) ||
+        !`${file.spaceName} ${file.name}`.toLocaleLowerCase().includes(query)
+      )
+        continue;
+      const item = projects.get(file.projectId) ?? { name: file.spaceName, count: 0 };
+      item.count++;
+      projects.set(file.projectId, item);
+    }
   const detailGroupId =
-    open?.kind === 'group' ? open.group.id : (open?.groupFilter ?? open?.space.groupId);
+    open?.kind === 'group'
+      ? open.group.id
+      : open?.kind === 'conversation'
+        ? (open.groupFilter ?? open.space.groupId)
+        : undefined;
   const detailGroup = data?.groups.find((item) => item.id === detailGroupId);
-  const detailName = open?.kind === 'group' ? open.group.name : open?.space.name;
+  const detailName =
+    open?.kind === 'group'
+      ? open.group.name
+      : open?.kind === 'project'
+        ? open.name
+        : open?.space.name;
   function bindButton(key: string, button: HTMLButtonElement | null) {
     if (button) buttons.current.set(key, button);
     else buttons.current.delete(key);
@@ -189,14 +213,27 @@ function ProductionPageContent() {
                   {detailName}
                 </h2>
                 <p>
-                  {open.kind === 'group'
-                    ? '管理分组内全部共享产物'
-                    : open.groupFilter
-                      ? '此对话在所选分组的共享产物'
-                      : '管理此对话生成的全部产物'}
+                  {open.kind === 'project'
+                    ? 'Codex 项目中已保存的文件与回复'
+                    : open.kind === 'group'
+                      ? '管理分组内全部共享产物'
+                      : open.groupFilter
+                        ? '此对话在所选分组的共享产物'
+                        : '管理此对话生成的全部产物'}
                 </p>
               </div>
               <div className="llm-production-actions">
+                {open.kind === 'project' &&
+                  features.some((f) => f.id === 'codex-web' && f.enabled) && (
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() => navigate('codex-web', open.id)}
+                    >
+                      <ArrowUpRight size={16} aria-hidden="true" />
+                      打开项目
+                    </button>
+                  )}
                 {open.kind === 'conversation' && detailGroup && (
                   <button
                     type="button"
@@ -220,6 +257,7 @@ function ProductionPageContent() {
               </div>
             </div>
             <ProductionLibrary
+              projectId={open.kind === 'project' ? open.id : undefined}
               conversationId={
                 open.kind === 'conversation' && !open.groupFilter
                   ? (open.space.conversationId ?? undefined)
@@ -228,8 +266,10 @@ function ProductionPageContent() {
               groupId={
                 open.kind === 'group'
                   ? open.group.id
-                  : (open.groupFilter ??
-                    (!open.space.conversationId ? (open.space.groupId ?? undefined) : undefined))
+                  : open.kind === 'project'
+                    ? undefined
+                    : (open.groupFilter ??
+                      (!open.space.conversationId ? (open.space.groupId ?? undefined) : undefined))
               }
               sourceConversationId={
                 open.kind === 'conversation' ? open.space.conversationId : undefined
@@ -332,6 +372,38 @@ function ProductionPageContent() {
                 ))}
               </div>
             </section>
+            {projects.size > 0 && (
+              <section className="llm-production-group-section" aria-label="Codex 项目">
+                <h2>Codex 项目</h2>
+                <div className="llm-production-group-grid">
+                  {[...projects]
+                    .sort((a, b) =>
+                      sort === 'name' ? a[1].name.localeCompare(b[1].name, 'zh-CN') : 0,
+                    )
+                    .map(([id, project]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className="llm-production-group-card"
+                        style={colors.style({ key: id })}
+                        ref={(button) => bindButton(id, button)}
+                        onClick={() => {
+                          returnFocus.current = id;
+                          setOpen({ kind: 'project', id, name: project.name });
+                        }}
+                      >
+                        <span className="llm-production-group-icon">
+                          <FolderOpen size={24} />
+                        </span>
+                        <span>
+                          <strong title={project.name}>{project.name}</strong>
+                          <small>{project.count} 个产物</small>
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              </section>
+            )}
             <section
               className="llm-production-conversation-section"
               aria-labelledby="production-conversations-heading"
@@ -394,7 +466,15 @@ function ProductionPageContent() {
                   ))}
                 </div>
               ) : (
-                <Empty title={spaces.length ? '没有匹配的对话空间' : '还没有产物'}>
+                <Empty
+                  title={
+                    spaces.length
+                      ? '没有匹配的对话空间'
+                      : projects.size
+                        ? '还没有对话产物'
+                        : '还没有产物'
+                  }
+                >
                   {spaces.length
                     ? '调整分组、类型或搜索关键词后再试。'
                     : '在聊天中生成文件或图片后，即可在这里管理。'}

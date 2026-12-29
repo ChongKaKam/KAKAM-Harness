@@ -34,8 +34,9 @@ const storageSettingsKey = 'llm-production:storage';
 const columns = `a.id,a.name,a.mime_type AS mimeType,a.size,a.created_at AS createdAt,
   a.expires_at AS expiresAt,a.conversation_id AS conversationId,a.message_id AS messageId,
   g.id AS groupId,a.delivery_item_id AS deliveryItemId,
-  COALESCE(g.name,c.title,'已删除对话的产物') AS spaceName`;
+  project.id AS projectId,COALESCE(project.name,g.name,c.title,'已删除对话的产物') AS spaceName`;
 const joins = `FROM production_artifacts a
+  LEFT JOIN production_projects project ON project.id=a.project_id AND project.user_id=a.user_id
   LEFT JOIN conversation_groups g ON g.id=COALESCE(a.group_id,(${artifactPublications} ORDER BY p.rowid LIMIT 1)) AND g.user_id=a.user_id
   LEFT JOIN conversations c ON c.id=a.conversation_id AND c.user_id=a.user_id`;
 const artifactSchema = z.object({
@@ -137,7 +138,7 @@ export class ProductionService extends Service {
       if (input.temporaryRetentionDays !== undefined) {
         const files = this.ctx.db.all<{ id: string; startedAt: string }>(
           `SELECT id,COALESCE(temporary_started_at,created_at) AS startedAt
-           FROM production_artifacts a WHERE user_id=? AND group_id IS NULL AND NOT EXISTS(${artifactPublications})`,
+           FROM production_artifacts a WHERE user_id=? AND group_id IS NULL AND project_id IS NULL AND NOT EXISTS(${artifactPublications})`,
           user.id,
         );
         for (const file of files)
@@ -217,11 +218,13 @@ export class ProductionService extends Service {
     name: string,
   ): ProductionSpace {
     const filter =
-      kind === 'group'
-        ? `(group_id=? OR ? IN (${artifactPublications}))`
-        : kind === 'conversation'
-          ? 'group_id IS NULL AND conversation_id=?'
-          : `group_id IS NULL AND conversation_id IS NULL AND NOT EXISTS(${artifactPublications})`;
+      kind === 'project'
+        ? 'project_id=?'
+        : kind === 'group'
+          ? `(group_id=? OR ? IN (${artifactPublications}))`
+          : kind === 'conversation'
+            ? 'group_id IS NULL AND conversation_id=?'
+            : `group_id IS NULL AND conversation_id IS NULL AND project_id IS NULL AND NOT EXISTS(${artifactPublications})`;
     const summary = this.ctx.db.get<{ artifactCount: number; size: number }>(
       `SELECT COUNT(*) AS artifactCount,COALESCE(SUM(size),0) AS size FROM production_artifacts a
        WHERE ${filter} AND user_id=?`,
@@ -242,6 +245,9 @@ export class ProductionService extends Service {
       userId,
     );
     const spaces = [
+      ...this.projects(userId).map((project) =>
+        this.space(userId, 'project', project.id, project.name),
+      ),
       ...groups.map((group) => this.space(userId, 'group', group.id, group.name)),
       ...conversations.map((conversation) =>
         this.space(userId, 'conversation', conversation.id, conversation.title),
@@ -252,13 +258,41 @@ export class ProductionService extends Service {
     return spaces;
   }
 
-  list(userId: string, filter: { conversationId?: string; groupId?: string } = {}): ProductionList {
-    if (filter.conversationId && filter.groupId) throw new HttpError(400, '请选择一个产物空间');
+  projects(userId: string) {
+    return this.ctx.db
+      .all<{ id: string; name: string; updatedAt: string; archived: number }>(
+        'SELECT id,name,updated_at AS updatedAt,archived FROM production_projects WHERE user_id=? ORDER BY archived,updated_at DESC,rowid DESC',
+        userId,
+      )
+      .map((project) => ({ ...project, archived: Boolean(project.archived) }));
+  }
+
+  project(userId: string, id: string) {
+    const project = this.ctx.db.get<{ id: string; name: string; archived: number }>(
+      'SELECT id,name,archived FROM production_projects WHERE user_id=? AND id=?',
+      userId,
+      id,
+    );
+    if (!project) throw new HttpError(404, '项目不存在');
+    return { ...project, archived: Boolean(project.archived) };
+  }
+
+  list(
+    userId: string,
+    filter: { conversationId?: string; groupId?: string; projectId?: string } = {},
+  ): ProductionList {
+    if ([filter.conversationId, filter.groupId, filter.projectId].filter(Boolean).length > 1)
+      throw new HttpError(400, '请选择一个产物空间');
     this.cleanup();
     let space: ProductionSpace | null = null;
     let scope = '';
     let scopeId: string | undefined;
-    if (filter.conversationId) {
+    if (filter.projectId) {
+      const project = this.project(userId, filter.projectId);
+      space = this.space(userId, 'project', project.id, project.name);
+      scope = ' AND a.project_id=?';
+      scopeId = project.id;
+    } else if (filter.conversationId) {
       const conversation = this.conversation(userId, filter.conversationId);
       if (conversation.groupId && !isHarnessConversation(this.ctx, userId, conversation.id)) {
         const group = this.group(userId, conversation.groupId);
@@ -502,6 +536,31 @@ export class ProductionService extends Service {
       );
       if (delivery.artifact) return delivery.artifact;
     }
+    return this.saveFile(user, input, validated, conversation, null, signal);
+  }
+
+  /** A user-selected immutable snapshot. It never becomes a chat attachment or project grant. */
+  saveProjectFile(
+    user: User,
+    projectId: string,
+    input: Pick<CreateProductionArtifact, 'name' | 'mimeType' | 'data' | 'idempotencyKey'>,
+  ) {
+    const project = this.project(user.id, projectId);
+    if (project.archived) throw new HttpError(409, '请先恢复已归档的项目');
+    const validated = artifactSchema
+      .pick({ name: true, mimeType: true, idempotencyKey: true })
+      .parse(input);
+    return this.saveFile(user, input, validated, null, project.id);
+  }
+
+  private saveFile(
+    user: User,
+    input: Pick<CreateProductionArtifact, 'data' | 'workspaceText'>,
+    validated: Omit<z.infer<typeof artifactSchema>, 'conversationId'>,
+    conversation: { id: string; groupId: string | null } | null,
+    projectId: string | null,
+    signal?: AbortSignal,
+  ): ProductionArtifact {
     if (!(input.data instanceof Uint8Array) || input.data.byteLength > productionLimits.fileBytes)
       throw new HttpError(400, '产物文件超过 20 MiB 限制');
     const hash = createHash('sha256').update(input.data).digest('hex');
@@ -512,10 +571,11 @@ export class ProductionService extends Service {
         mime_type: string;
         content_hash: string;
         conversation_id: string | null;
+        project_id: string | null;
         message_id: string | null;
         delivery_item_id: string | null;
       }>(
-        'SELECT id,name,mime_type,content_hash,conversation_id,message_id,delivery_item_id FROM production_artifacts WHERE user_id=? AND idempotency_key=?',
+        'SELECT id,name,mime_type,content_hash,conversation_id,project_id,message_id,delivery_item_id FROM production_artifacts WHERE user_id=? AND idempotency_key=?',
         user.id,
         validated.idempotencyKey,
       );
@@ -524,7 +584,8 @@ export class ProductionService extends Service {
           existing.name !== validated.name ||
           existing.mime_type !== validated.mimeType ||
           existing.content_hash !== hash ||
-          existing.conversation_id !== conversation.id ||
+          existing.conversation_id !== (conversation?.id ?? null) ||
+          existing.project_id !== projectId ||
           existing.message_id !== (validated.messageId ?? null) ||
           existing.delivery_item_id !== (validated.deliveryItemId ?? null)
         )
@@ -542,23 +603,24 @@ export class ProductionService extends Service {
       );
     const id = randomUUID();
     const createdAt = new Date().toISOString();
-    const hasWorkspace = isHarnessConversation(this.ctx, user.id, conversation.id);
-    const groupId = hasWorkspace ? null : conversation.groupId;
+    const hasWorkspace = conversation && isHarnessConversation(this.ctx, user.id, conversation.id);
+    const groupId = hasWorkspace ? null : (conversation?.groupId ?? null);
     if (groupId) this.group(user.id, groupId);
-    const expiresAt = groupId
-      ? null
-      : new Date(
-          Date.parse(createdAt) + this.preferences(user.id).temporaryRetentionDays * day,
-        ).toISOString();
+    const expiresAt =
+      groupId || projectId
+        ? null
+        : new Date(
+            Date.parse(createdAt) + this.preferences(user.id).temporaryRetentionDays * day,
+          ).toISOString();
     signal?.throwIfAborted();
     const persist = () => {
       this.ctx.db.run(
         `INSERT INTO production_artifacts(id,user_id,conversation_id,message_id,group_id,name,mime_type,
-       size,data,content_hash,created_at,temporary_started_at,expires_at,idempotency_key,delivery_item_id)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       size,data,content_hash,created_at,temporary_started_at,expires_at,idempotency_key,delivery_item_id,project_id)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         id,
         user.id,
-        conversation.id,
+        conversation?.id ?? null,
         validated.messageId ?? null,
         groupId,
         validated.name,
@@ -567,13 +629,18 @@ export class ProductionService extends Service {
         input.data,
         hash,
         createdAt,
-        groupId ? null : createdAt,
+        groupId || projectId ? null : createdAt,
         expiresAt,
         validated.idempotencyKey ?? null,
         validated.deliveryItemId ?? null,
+        projectId,
       );
-      if (hasWorkspace)
-        recordWorkspaceArtifact(this.ctx, user.id, id, { ...input, name: validated.name });
+      if (hasWorkspace && conversation)
+        recordWorkspaceArtifact(this.ctx, user.id, id, {
+          ...input,
+          ...validated,
+          conversationId: conversation.id,
+        });
     };
     if (this.ctx.db.connection.isTransaction) persist();
     else this.ctx.db.transaction(persist);
@@ -656,7 +723,7 @@ export class ProductionService extends Service {
       `UPDATE production_artifacts AS a SET temporary_started_at=COALESCE(temporary_started_at,created_at),
        expires_at=strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(temporary_started_at,created_at),
          '+' || COALESCE((SELECT temporary_retention_days FROM production_preferences p WHERE p.user_id=a.user_id),7) || ' days')
-       WHERE group_id IS NULL AND expires_at IS NULL AND NOT EXISTS(${artifactPublications})`,
+       WHERE group_id IS NULL AND project_id IS NULL AND expires_at IS NULL AND NOT EXISTS(${artifactPublications})`,
     );
     return Number(
       this.ctx.db.run(

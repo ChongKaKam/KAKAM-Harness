@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server/app';
 import { mockProvider } from './mock-provider';
+import { mockCodex } from './mock-codex';
 import { hashPassword } from '../src/kernel/crypto';
 import { randomUUID } from 'node:crypto';
 import { layoutConversation, layoutReply } from './layout-fixture';
@@ -10,7 +11,9 @@ import { fixtureSessionPath } from './e2e-session';
 import { syntaxConversation, syntaxReply } from './syntax-fixture';
 const dir = await mkdtemp(join(tmpdir(), 'kh-e2e-'));
 const mock = await mockProvider(3211);
+const codex = await mockCodex(dir);
 const { app, kernel } = await createApp({
+  codexWeb: codex.config,
   dataDir: dir,
   secret: 'local-browser-test-secret-minimum-32-characters',
   port: 3210,
@@ -64,6 +67,7 @@ const owner = kernel.ctx.db.get<{ id: string }>(
   'SELECT id FROM users WHERE email=?',
   'admin@example.test',
 )!;
+codex.config.ownerId = owner.id;
 kernel.ctx.db.run(
   'INSERT INTO conversations(id,user_id,title,updated_at) VALUES(?,?,?,?)',
   syntaxConversation,
@@ -109,6 +113,7 @@ async function stop() {
   server.close(async () => {
     await kernel.stop();
     await mock.close();
+    await codex.close();
     await rm(fixtureSessionPath, { force: true });
     await rm(dir, { recursive: true, force: true });
     process.exit(0);

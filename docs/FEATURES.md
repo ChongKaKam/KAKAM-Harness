@@ -16,7 +16,7 @@ src/features/bookmarks/
 
 manifest 的实际类型在 [`shared/types.ts`](../src/shared/types.ts)。它描述 `id`、`name`、`description`、`kind`、`version`、可选 `adminOnly`；没有 `server.entry`、`client.entry`、路由或权限声明语言。依赖放在 server 的 `inject`，UI 位置放在 client registry。不要将其他插件框架的 manifest 字段直接套入本项目。
 
-`enabled` 是服务器返回的运行时状态，不应靠在 manifest 中写 `enabled: false` 实现默认停用。当前新 plugin 在没有历史设置时默认启用，已有设置存于 `settings` 的 `feature:<id>`；core 始终启用。改变这个策略需修改 Kernel 并同步测试与说明。
+`enabled` 是服务器返回的运行时状态，不应靠在 manifest 中写 `enabled: false` 实现默认停用。新 plugin 没有历史设置时采用 `kernel.register(manifest, server, enabledByDefault)` 的第三个参数，省略时为 true。已有设置存于 `settings` 的 `feature:<id>` 并优先使用。core 始终启用。
 
 ## 示例：私人收藏功能
 
@@ -276,6 +276,10 @@ ctx.effect(() => {
 `GET /api/auth/status` 公开返回 `{needsSetup, registrationEnabled}`，禁止缓存。空实例始终开放首位管理员注册，旧安装未设置开关时沿用开放状态。管理员通过 `PATCH /api/admin/registration` 发送严格的 `{"enabled": false}` 或 `{"enabled": true}`，响应与状态查询相同。未登录返回 401，非管理员返回 403，非布尔值或未知字段返回 400。
 
 开关存于 SQLite `settings` 的 `auth:registration`。关闭后 `POST /api/auth/register` 在计算密码哈希前及插入用户的同步事务中都检查开关，关闭时返回 403。已有登录、绑定旧邮箱和管理员添加用户继续可用。
+
+## Codex Web
+
+独立插件 `codex-web` 由 [server.ts](../src/features/codex-web/server.ts) 绑定指定管理员。后台 WebSocket 只连接预配置的 Monitor 网关。产物服务提供项目快照，`ctx.inject(['relayTransfer','http'], ...)` 仅在中转站运行期间注册交换路由，使用同一套 RelayStore 和附件上传实例。中转密钥不能访问 Codex。配置、审批、会话恢复和 API 见 [Codex Web](CODEX_WEB.md)。
 
 ## 信息中转站
 

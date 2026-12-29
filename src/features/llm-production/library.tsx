@@ -17,6 +17,7 @@ import './production.css';
 interface ProductionLibraryProps {
   conversationId?: string;
   groupId?: string;
+  projectId?: string;
   /** Filter by source without changing the shared group-space API contract. */
   sourceConversationId?: string | null;
   showSpace?: boolean;
@@ -27,7 +28,7 @@ export function ProductionLibrary(props: ProductionLibraryProps) {
   const { user } = useWorkspace();
   return (
     <ProductionLibraryContent
-      key={`${user.id}:${props.conversationId ?? ''}:${props.groupId ?? ''}:${props.sourceConversationId ?? 'all'}:${props.sourceConversationId === null}`}
+      key={`${user.id}:${props.conversationId ?? ''}:${props.groupId ?? ''}:${props.projectId ?? ''}:${props.sourceConversationId ?? 'all'}:${props.sourceConversationId === null}`}
       {...props}
     />
   );
@@ -36,6 +37,7 @@ export function ProductionLibrary(props: ProductionLibraryProps) {
 function ProductionLibraryContent({
   conversationId,
   groupId,
+  projectId,
   sourceConversationId,
   showSpace = false,
   refreshed,
@@ -75,6 +77,7 @@ function ProductionLibraryContent({
     const query = new URLSearchParams();
     if (conversationId) query.set('conversationId', conversationId);
     else if (groupId) query.set('groupId', groupId);
+    else if (projectId) query.set('projectId', projectId);
     setLoading(true);
     setData(undefined);
     setError('');
@@ -91,7 +94,7 @@ function ProductionLibraryContent({
     return () => {
       valid = false;
     };
-  }, [conversationId, groupId, revision]);
+  }, [conversationId, groupId, projectId, revision]);
   const reload = () => {
     deleteTrigger.current = null;
     setConfirm(undefined);
@@ -104,7 +107,8 @@ function ProductionLibraryContent({
   const scopedArtifacts = data?.artifacts.filter(
     (artifact) =>
       sourceConversationId === undefined ||
-      (artifact.conversationId === sourceConversationId &&
+      (!artifact.projectId &&
+        artifact.conversationId === sourceConversationId &&
         (sourceConversationId !== null ||
           artifact.groupId === (groupId ?? null) ||
           (!!groupId && artifact.publishedGroupIds?.includes(groupId)))),
@@ -161,7 +165,9 @@ function ProductionLibraryContent({
           <span>
             {data.space.kind === 'group'
               ? `分组共享 · 默认不过期${sourceConversationId !== undefined ? ' · 当前对话产物' : ''}`
-              : '当前对话产物 · 保留期限见文件详情'}
+              : data.space.kind === 'project'
+                ? '项目快照 · 默认不过期'
+                : '当前对话产物 · 保留期限见文件详情'}
           </span>
           <span>
             {scopedArtifacts?.length ?? 0} 个文件 ·{' '}
@@ -277,7 +283,9 @@ function ProductionLibraryContent({
           <Empty title={search ? '没有匹配的产物' : '还没有产物'}>
             {search
               ? '调整搜索关键词后再试。'
-              : '在聊天中说明需要的文件格式或图片，模型生成后会出现在这里，可随时下载。'}
+              : projectId
+                ? '在项目文件或回复中选择「保存到产物」即可保留快照。'
+                : '在聊天中说明需要的文件格式或图片，模型生成后会出现在这里，可随时下载。'}
           </Empty>
         ))}
       {preview && <ProductionPreview artifact={preview} close={() => setPreview(undefined)} />}

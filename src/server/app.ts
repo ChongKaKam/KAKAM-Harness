@@ -18,6 +18,7 @@ import * as chat from '../features/chat/server';
 import * as usage from '../features/usage/server';
 import * as prompts from '../features/prompts/server';
 import * as relay from '../features/relay/server';
+import * as codexWeb from '../features/codex-web/server';
 import * as openaiGateway from '../features/openai-gateway/server';
 import * as preferences from '../features/preferences/server';
 import * as contextManager from '../features/context-manager/server';
@@ -39,6 +40,11 @@ export async function createApp(config: Config) {
     await kernel.register(usage.manifest, usage.server);
     await kernel.register(prompts.manifest, prompts.server);
     await kernel.register(relay.manifest, relay.createRelayFeature(config.dataDir));
+    await kernel.register(
+      codexWeb.manifest,
+      codexWeb.createCodexFeature(config.codexWeb, config.maxConcurrentChats),
+      !!config.codexWeb,
+    );
     await kernel.register(preferences.manifest, preferences.server);
     await kernel.register(contextManager.manifest, contextManager.server);
     await kernel.register(
@@ -115,10 +121,18 @@ export async function createApp(config: Config) {
     req.user = kernel.ctx.auth.resolve(req.cookies.kh_session);
     next();
   });
+  const visible = (id: string, userId: string) =>
+    id !== codexWeb.manifest.id || !config.codexWeb || config.codexWeb.ownerId === userId;
   app.get('/api/features', requireUser, (req, res) =>
-    res.json(kernel.manifests(req.user!.role === 'admin')),
+    res.json(
+      kernel
+        .manifests(req.user!.role === 'admin')
+        .filter((feature) => visible(feature.id, req.user!.id)),
+    ),
   );
   app.patch('/api/features/:id', requireAdmin, async (req, res) => {
+    if (!visible(String(req.params.id), req.user!.id))
+      throw new HttpError(403, '仅限指定的管理员账号');
     const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
     await kernel.toggle(String(req.params.id), enabled);
     res.json({ ok: true });

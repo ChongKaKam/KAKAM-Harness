@@ -1,0 +1,26 @@
+# Optional overlay for the existing Monitor gateway. Mount only the prepared subdirectory.
+services:
+  app:
+    environment:
+      CODEX_WEB_OWNER_ID: '${CODEX_WEB_OWNER_ID:?Set the Drift administrator account ID}'
+      CODEX_APP_SERVER_TOKEN: '${CODEX_APP_SERVER_TOKEN:?Register a dedicated service in Monitor}'
+      CODEX_APP_SERVER_URL: ws://codex-gateway:4500/ws
+      CODEX_WEB_PROJECT_ROOT: /workspace/drift-space
+    networks:
+      - default
+      - codex
+    volumes:
+      - type: volume
+        source: codex-projects
+        target: /workspace/drift-space
+        volume:
+          nocopy: true
+          subpath: drift-space
+networks:
+  codex:
+    external: true
+    name: kakamlab-codex-net
+volumes:
+  codex-projects:
+    external: true
+    name: '${CODEX_WORKSPACE_VOLUME:-kakam-monitor_codex-workspace}'
