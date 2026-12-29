@@ -1,8 +1,35 @@
+// App Server has its own effort catalog. It differs from the ordinary chat adapters.
+export const codexEfforts = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+] as const;
+export type CodexEffort = (typeof codexEfforts)[number];
+export const codexReviewers = ['user', 'auto_review'] as const;
+export type CodexReviewer = (typeof codexReviewers)[number];
+export interface CodexOptions {
+  model?: string;
+  effort?: CodexEffort;
+  approvalsReviewer: CodexReviewer;
+}
+export interface CodexModel {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  efforts: CodexEffort[];
+  defaultEffort: CodexEffort | null;
+}
+
 export interface CodexConnection {
   configured: boolean;
   connected: boolean;
   plan?: string;
-  models: { id: string; name: string }[];
+  models: CodexModel[];
   error?: string;
 }
 
@@ -35,6 +62,10 @@ export interface CodexTurn {
   prompt: string;
   response: string;
   model: string | null;
+  requestedModel: string | null;
+  requestedEffort: CodexEffort | null;
+  effort: CodexEffort | null;
+  approvalsReviewer: CodexReviewer;
   activity: string[];
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   error: string | null;

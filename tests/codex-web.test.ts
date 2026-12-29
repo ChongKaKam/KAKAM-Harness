@@ -177,8 +177,20 @@ test('only the designated administrator sees or controls the plugin, no secrets 
     connected: true,
     plan: 'plus',
     models: [
-      { id: 'mock-a', name: '模拟 A' },
-      { id: 'mock-b', name: '模拟 B' },
+      {
+        id: 'mock-a',
+        name: '模拟 A',
+        isDefault: true,
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+        defaultEffort: 'medium',
+      },
+      {
+        id: 'mock-b',
+        name: '模拟 B',
+        isDefault: false,
+        efforts: ['low', 'high'],
+        defaultEffort: 'low',
+      },
     ],
   });
   assert.equal(state.starts, 0);
@@ -328,6 +340,127 @@ test('file approvals are single-use and limited to the displayed project change'
   }
 });
 
+test('reasoning and native review are applied on start and resume, replayed exactly and reset to defaults', async () => {
+  const { threadId } = await create();
+  const path = prefix + '/threads/' + threadId + '/turns';
+  const body = {
+    requestId: randomUUID(),
+    prompt: '自动通过',
+    model: 'mock-a',
+    effort: 'persistent',
+    approvalsReviewer: 'auto_review',
+  };
+  const calls = state.starts;
+  const decisions = state.decisions.length;
+  await json(path, body);
+  const first = await waitFor(threadId);
+  assert.equal(first.status, 'completed');
+  assert.deepEqual(state.selections.slice(-2), [
+    { method: 'thread/start', model: 'mock-a', approvalsReviewer: 'auto_review' },
+    {
+      method: 'turn/start',
+      model: 'mock-a',
+      effort: 'persistent',
+      approvalsReviewer: 'auto_review',
+    },
+  ]);
+  assert.equal(first.requestedEffort, 'persistent');
+  assert.equal(first.effort, 'persistent');
+  assert.equal(first.approvalsReviewer, 'auto_review');
+  assert.deepEqual(first.activity.slice(-2), ['自动审批 · 命令正在审查', '自动审批 · 命令已通过']);
+  assert.doesNotMatch(JSON.stringify(first), /private/);
+  assert.equal((await json(path, body)).replayed, true);
+  for (const option of [{ effort: 'low' }, { approvalsReviewer: 'user' }]) {
+    assert.equal((await request(path, { ...body, ...option })).status, 409);
+  }
+  assert.equal(state.starts, calls + 1);
+  for (const [prompt, outcome] of [
+    ['自动拒绝', '已拒绝'],
+    ['审批超时', '已超时'],
+    ['审批中止', '已中止'],
+  ]) {
+    await json(path, { ...body, requestId: randomUUID(), prompt });
+    const turn = await waitFor(threadId);
+    assert.equal(turn.activity.at(-1), '自动审批 · 命令' + outcome);
+    assert.equal(turn.approval, undefined);
+  }
+  assert.equal(state.decisions.length, decisions);
+  await json(path, { ...body, requestId: randomUUID(), prompt: '策略覆盖', effort: 'high' });
+  const effective = await waitFor(threadId);
+  assert.equal(effective.requestedEffort, 'high');
+  assert.equal(effective.effort, 'low');
+  await submit(threadId, '恢复默认');
+  const reset = await waitFor(threadId);
+  assert.equal(reset.requestedEffort, null);
+  assert.equal(reset.effort, 'medium');
+  assert.equal(reset.approvalsReviewer, 'user');
+  assert.deepEqual(state.selections.slice(-2), [
+    { method: 'thread/resume', model: undefined, approvalsReviewer: 'user' },
+    { method: 'turn/start', model: 'mock-a', effort: 'medium', approvalsReviewer: 'user' },
+  ]);
+});
+
+test('invalid overrides, unsupported model efforts and reviewer mismatches never reach turn/start', async () => {
+  const { threadId } = await create();
+  const path = prefix + '/threads/' + threadId + '/turns';
+  const calls = state.starts;
+  for (const override of [
+    { effort: 'none' },
+    { effort: 'future' },
+    { approvalPolicy: 'never' },
+    { approvalsReviewer: 'always' },
+    { sandbox: 'danger-full-access' },
+  ]) {
+    assert.equal(
+      (await request(path, { requestId: randomUUID(), prompt: '拒绝覆盖', ...override })).status,
+      400,
+    );
+  }
+  for (const option of [
+    { model: 'hidden' },
+    { model: 'mock-b', effort: 'persistent' },
+    { effort: 'minimal' },
+  ]) {
+    await json(path, { requestId: randomUUID(), prompt: '模型校验', ...option });
+    assert.equal((await waitFor(threadId)).status, 'failed');
+  }
+  state.wrongReviewer = true;
+  try {
+    for (const approvalsReviewer of ['user', 'auto_review']) {
+      await json(path, { requestId: randomUUID(), prompt: '审批校验', approvalsReviewer });
+      assert.match((await waitFor(threadId)).error!, /审批方式/);
+    }
+  } finally {
+    state.wrongReviewer = false;
+  }
+  assert.equal(state.starts, calls);
+});
+
+test('auto review never accepts a manual fallback and interrupts a changed approval mode', async () => {
+  const { threadId } = await create();
+  const send = (prompt: string) =>
+    json(prefix + '/threads/' + threadId + '/turns', {
+      requestId: randomUUID(),
+      prompt,
+      approvalsReviewer: 'auto_review',
+    });
+  const count = state.decisions.length;
+  await send('审批');
+  const turn = await waitFor(threadId, (t) => !!t.approval);
+  assert.equal(turn.approval!.detail, 'ls -l');
+  assert.equal(state.decisions.length, count);
+  await json(prefix + '/turns/' + turn.id + '/approval', {
+    approvalId: turn.approval!.id,
+    accept: false,
+  });
+  assert.equal((await waitFor(threadId)).status, 'completed');
+  assert.deepEqual(state.decisions.slice(count), ['decline']);
+  await send('审批方式变化');
+  const interrupted = await waitFor(threadId);
+  assert.equal(interrupted.status, 'interrupted');
+  assert.match(interrupted.activity.join(' '), /审批方式已变化/);
+});
+
 test('relay and artifacts copy real files in both directions, preserve permissions and lifetimes and unload independently', async () => {
   const a = await create();
   const b = await create();
@@ -461,4 +594,26 @@ test('plugin shutdown interrupts active turns and restart preserves projects wit
   assert.equal(state.starts, calls);
   await submit(threadId, '重启后继续');
   assert.equal((await waitFor(threadId)).status, 'completed');
+});
+
+test('legacy Codex turns migrate once, retain their text and default to manual review', async () => {
+  const { threadId } = await create();
+  const requestId = randomUUID();
+  await submit(threadId, '旧版对话', requestId);
+  const first = await waitFor(threadId);
+  const db = app.kernel.ctx.db.connection;
+  db.exec(`ALTER TABLE codex_turns DROP COLUMN requested_effort;
+    ALTER TABLE codex_turns DROP COLUMN effort;
+    ALTER TABLE codex_turns DROP COLUMN approvals_reviewer;`);
+  for (let i = 0; i < 2; i++) {
+    await stop();
+    await start();
+    const legacy = await waitFor(threadId);
+    assert.equal(legacy.id, first.id);
+    assert.equal(legacy.response, first.response);
+    assert.equal(legacy.requestedEffort, null);
+    assert.equal(legacy.effort, null);
+    assert.equal(legacy.approvalsReviewer, 'user');
+    assert.equal((await submit(threadId, '旧版对话', requestId)).replayed, true);
+  }
 });

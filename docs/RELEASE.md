@@ -2,7 +2,7 @@
 
 本页是 Drift Space 的发布操作手册，供开发者和 Agent 执行。产品使用 GitHub `main` 作为当前生产代码来源，`deploy.sh` 是唯一部署入口。实现任务完成并不自动意味着可以提交、推送或部署；按当前请求及会话中已有的用户授权执行。用户一次提出「commit、push、部署」即授权完整流程，无需每一步重复确认。提交、推送、部署是三个独立结果，交付时分别报告。
 
-当前生产目标（2026-10-06 核对）：SSH `chris@ssh.kakamlab.com`，仓库 `~/workspace/KAKAM-Harness`，公开地址 `https://drift.kakamlab.com`，Compose 项目 `kakam-harness`，应用监听宿主机 `127.0.0.1:3600`。共享 Memory 身份已分配，生产 `.env` 保存 `COMPOSE_FILE=compose.yaml:compose.memory-shared.yaml`；数据库接入与备份见 [Memory 数据库](MEMORY_DATABASE.md)。目标如有变更，先核对真实部署状态并同步本页；不要把登录密钥或真实 `.env` 写进仓库。
+当前生产目标于 2026-12-29 核对。SSH 为 `chris@ssh.kakamlab.com`，仓库为 `~/workspace/KAKAM-Harness`，公开地址为 `https://drift.kakamlab.com`，Compose 项目为 `kakam-harness`，应用监听宿主机 `127.0.0.1:3600`。生产已启用共享 Memory 和 [Codex Web](CODEX_WEB.md)，`.env` 中的组合为 `COMPOSE_FILE=compose.yaml:compose.memory-shared.yaml:compose.codex-web.yaml`。数据库接入与备份见 [Memory 数据库](MEMORY_DATABASE.md)。目标如有变更，先核对真实部署状态并同步本页。不要把登录密钥或真实 `.env` 写进仓库。
 
 ## Git 提交规范
 

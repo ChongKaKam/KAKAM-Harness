@@ -367,6 +367,7 @@
   padding-inline: 8px;
 }
 .cw-composer {
+  container-type: inline-size;
   background: var(--surface);
   border-radius: var(--radius-floating);
   box-shadow: var(--shadow-md);
@@ -385,18 +386,99 @@
   outline: none;
   max-height: 24vh;
 }
-:root .cw-composer select {
-  font-size: var(--font-ui);
-  color: var(--muted);
-  background: transparent;
-  width: auto;
-  max-width: calc(100% - 104px);
-  min-width: 0;
-  box-shadow: none;
-  padding: 8px;
-}
-.cw-composer-tools {
+.cw-composer-tools,
+.cw-turn-options {
+  display: flex;
+  align-items: center;
   gap: 4px;
+}
+.cw-choice {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-direction: row;
+  margin: 0;
+  min-width: 0;
+  gap: 4px;
+  padding: 8px;
+  min-height: var(--control-lg);
+  color: var(--muted);
+  border-radius: var(--radius-hover);
+  font-size: var(--font-ui);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.cw-choice svg {
+  flex-shrink: 0;
+}
+.cw-choice span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cw-turn-options {
+  flex-shrink: 0;
+}
+.cw-choice[data-auto='true'],
+.cw-choice:has(select:enabled):hover {
+  color: var(--ink);
+  background: var(--selection);
+}
+.cw-choice:has(select:disabled) {
+  opacity: 0.65;
+}
+.cw-choice:has(select:focus-visible) {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+:root .cw-choice select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+:root .cw-choice select:disabled {
+  cursor: default;
+}
+.cw-choice-hint {
+  margin: 4px 8px;
+  font-size: var(--font-caption);
+  line-height: 1.5;
+  color: var(--muted);
+}
+@container (max-width: 540px) {
+  .cw-composer-tools {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0 4px;
+  }
+  .cw-composer-tools .grow {
+    display: none;
+  }
+  .cw-composer-tools .cw-turn-options {
+    grid-column: 1 / 3;
+    grid-row: 2;
+    gap: 0;
+  }
+  .cw-composer-tools .cw-send {
+    grid-column: 3;
+    grid-row: 1 / 3;
+    align-self: end;
+  }
+  .cw-composer-tools .cw-choice {
+    width: fit-content;
+    max-width: 100%;
+    padding-inline: 6px;
+    font-size: var(--font-caption);
+  }
+}
+@container (max-width: 332px) {
+  .cw-turn-options .cw-choice svg:first-child {
+    display: none;
+  }
 }
 .cw-send {
   display: grid;

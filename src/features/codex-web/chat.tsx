@@ -14,11 +14,19 @@ import { copyText } from '../../client/clipboard';
 import { ErrorNote, Spinner } from '../../client/components';
 import { useWorkspace } from '../../client/context';
 import { Markdown } from '../../client/markdown';
-import type { CodexConnection, CodexHistory, CodexProject, CodexThread, CodexTurn } from './types';
+import { CodexChoices, resolveModel, TurnChoices } from './choices';
+import type {
+  CodexConnection,
+  CodexHistory,
+  CodexOptions,
+  CodexProject,
+  CodexThread,
+  CodexTurn,
+} from './types';
 
 export interface Draft {
   prompt: string;
-  model: string;
+  options?: CodexOptions;
   requestId?: string;
 }
 
@@ -56,6 +64,7 @@ function Reply({ turn, relay, archived }: { turn: CodexTurn; relay: boolean; arc
         <SquareTerminal size={18} />
         <strong>Codex</strong>
         <span>{turn.model}</span>
+        <TurnChoices turn={turn} />
         <time dateTime={turn.createdAt}>
           {new Date(turn.createdAt).toLocaleTimeString('zh-CN', {
             hour: '2-digit',
@@ -170,11 +179,23 @@ export function CodexChat({
   const follow = useRef(true);
   const pendingScroll = useRef<number | undefined>(undefined);
   const latest = history?.turns.at(-1);
+  const options: CodexOptions = draft.options ?? {
+    model: latest?.requestedModel ?? undefined,
+    effort: latest?.requestedEffort ?? undefined,
+    approvalsReviewer: latest?.approvalsReviewer ?? 'user',
+  };
+  const models = connection?.models ?? [];
+  const selected = resolveModel(models, options.model);
+  const stale =
+    connection?.connected &&
+    ((options.model && !selected) ||
+      (options.effort && !selected?.efforts.includes(options.effort)));
   const active = latest?.status === 'running' ? latest.id : undefined;
   const runningElsewhere = project.threads.find((t) => t.running && t.id !== thread.id);
   const canSend =
     !busy &&
     !active &&
+    !stale &&
     !runningElsewhere &&
     !!connection?.connected &&
     !!history &&
@@ -264,18 +285,18 @@ export function CodexChat({
     const prompt = draft.prompt.trim();
     setBusy(true);
     setError('');
-    setDraft({ ...draft, requestId });
+    setDraft({ ...draft, options, requestId });
     try {
       const { turn } = await post<{ turn: CodexTurn }>(path + '/turns', {
         requestId,
         prompt,
-        model: draft.model || undefined,
+        ...options,
       });
       follow.current = true;
       setHistory(
         (data) => data && { ...data, turns: [...data.turns.filter((t) => t.id !== turn.id), turn] },
       );
-      setDraft({ prompt: '', model: draft.model });
+      setDraft({ prompt: '' });
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -369,6 +390,9 @@ export function CodexChat({
             </button>
           </div>
         )}
+        {!project.archived && stale && (
+          <ErrorNote text="所选模型或思考程度已不可用，请重新选择。" />
+        )}
         {project.archived ? (
           <p className="cw-hint">已归档，可从「管理项目」恢复。</p>
         ) : (
@@ -381,7 +405,7 @@ export function CodexChat({
               maxLength={100000}
               value={draft.prompt}
               disabled={busy}
-              onChange={(e) => setDraft({ prompt: e.target.value, model: draft.model })}
+              onChange={(e) => setDraft({ prompt: e.target.value, options: draft.options })}
               onKeyDown={(e) => {
                 if (
                   e.key === 'Enter' &&
@@ -405,19 +429,12 @@ export function CodexChat({
               >
                 <Paperclip size={19} />
               </button>
-              <select
-                aria-label="Codex 模型"
-                value={draft.model}
-                disabled={busy}
-                onChange={(e) => setDraft({ prompt: draft.prompt, model: e.target.value })}
-              >
-                <option value="">Monitor 默认模型</option>
-                {connection?.models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
+              <CodexChoices
+                options={options}
+                models={models}
+                disabled={busy || !history || !connection?.connected || !!active}
+                change={(value) => setDraft({ prompt: draft.prompt, options: value })}
+              />
               <span className="grow" />
               {active ? (
                 <button
@@ -441,6 +458,17 @@ export function CodexChat({
                 </button>
               )}
             </div>
+            {options.approvalsReviewer === 'auto_review' && (
+              <p className="cw-choice-hint">
+                Codex 按风险审批，获批后可能在项目沙箱外执行。需要你确认时仍会提示。
+              </p>
+            )}
+            {options.effort === 'ultra' && (
+              <p className="cw-choice-hint">超高思考可自动委派子任务，可能消耗更多额度。</p>
+            )}
+            {options.effort === 'persistent' && (
+              <p className="cw-choice-hint">持续思考可能消耗更多额度。Web 单轮任务最长 60 分钟。</p>
+            )}
           </div>
         )}
       </div>

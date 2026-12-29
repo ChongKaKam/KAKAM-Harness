@@ -20,12 +20,19 @@ export async function mockCodex(dir: string) {
     auth: 'chatgpt',
     requests: [] as string[],
     threads: new Map<string, string>(),
+    selections: [] as {
+      method: string;
+      approvalsReviewer: string;
+      model?: string;
+      effort?: string;
+    }[],
     decisions: [] as string[],
     starts: 0,
     interrupts: 0,
     wrongDirectory: false,
     invalidSandbox: false,
     wrongProvider: false,
+    wrongReviewer: false,
     extraWriteAccess: false,
     networkAccess: false,
   };
@@ -36,6 +43,7 @@ export async function mockCodex(dir: string) {
     }
     let threadId = '',
       cwd = '',
+      reviewer = '',
       turnId = '',
       prompt = '';
     const send = (value: object) => {
@@ -67,17 +75,29 @@ export async function mockCodex(dir: string) {
       if (method === 'initialize') reply({ userAgent: 'mock' });
       if (method === 'account/read')
         reply({ account: { type: state.auth, email: 'redacted@example.test', planType: 'plus' } });
-      if (method === 'model/list')
+      if (method === 'model/list') {
+        const efforts = p.cursor
+          ? ['low', 'high']
+          : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'high', 'future'];
+        const entry = {
+          model: p.cursor ? 'mock-b' : 'mock-a',
+          displayName: p.cursor ? '模拟 B' : '模拟 A',
+          isDefault: !p.cursor,
+          defaultReasoningEffort: p.cursor ? 'low' : 'medium',
+          supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort })),
+        };
         reply(
           p.cursor
-            ? { data: [{ model: 'mock-b', displayName: '模拟 B' }] }
-            : { data: [{ model: 'mock-a', displayName: '模拟 A' }], nextCursor: 'page2' },
+            ? { data: [entry] }
+            : { data: [entry, { model: 'hidden', hidden: true }], nextCursor: 'page2' },
         );
+      }
       if (method === 'thread/start' || method === 'thread/resume') {
         if (
           dirname(p.cwd) !== projectRoot ||
-          !p.sandbox ||
-          p.approvalsReviewer !== 'user' ||
+          p.sandbox !== 'workspace-write' ||
+          p.approvalPolicy !== 'on-request' ||
+          !['user', 'auto_review'].includes(p.approvalsReviewer) ||
           p.config ||
           p.modelProvider ||
           (p.threadId && state.threads.get(p.threadId) !== p.cwd)
@@ -86,13 +106,19 @@ export async function mockCodex(dir: string) {
           return;
         }
         cwd = p.cwd;
+        reviewer = p.approvalsReviewer;
+        state.selections.push({ method, approvalsReviewer: reviewer, model: p.model });
         threadId = p.threadId || randomUUID();
         state.threads.set(threadId, cwd);
         reply({
           thread: { id: threadId, cwd, status: { type: 'idle' } },
           cwd: state.wrongDirectory ? dir : cwd,
           approvalPolicy: p.approvalPolicy,
-          approvalsReviewer: p.approvalsReviewer,
+          approvalsReviewer: state.wrongReviewer
+            ? reviewer === 'user'
+              ? 'auto_review'
+              : 'user'
+            : reviewer,
           sandbox: {
             writableRoots: state.extraWriteAccess ? [projectRoot] : [],
             networkAccess: state.networkAccess,
@@ -106,13 +132,36 @@ export async function mockCodex(dir: string) {
         });
       }
       if (method === 'turn/start') {
-        if (p.threadId !== threadId || p.cwd !== cwd) {
+        if (
+          p.threadId !== threadId ||
+          p.cwd !== cwd ||
+          p.approvalPolicy !== 'on-request' ||
+          p.approvalsReviewer !== reviewer ||
+          p.sandboxPolicy
+        ) {
           client.close();
           return;
         }
+        state.selections.push({
+          method,
+          approvalsReviewer: reviewer,
+          model: p.model,
+          effort: p.effort,
+        });
         state.starts++;
         turnId = randomUUID();
         prompt = p.input[0].text;
+        send({
+          method: 'thread/settings/updated',
+          params: {
+            threadId,
+            threadSettings: {
+              model: p.model,
+              effort: prompt === '策略覆盖' ? 'low' : p.effort,
+              approvalsReviewer: prompt === '审批方式变化' ? 'user' : reviewer,
+            },
+          },
+        });
         event('item/agentMessage/delta', { itemId: 'answer', delta: '已处理' });
         reply({ turn: { id: turnId, status: 'inProgress' } });
         event('item/agentMessage/delta', {
@@ -123,7 +172,23 @@ export async function mockCodex(dir: string) {
         event('item/completed', {
           item: { type: 'reasoning', id: 'private', text: 'private reasoning' },
         });
-        if (prompt === '等待') return;
+        if (prompt === '等待' || prompt === '审批方式变化') return;
+        if (reviewer === 'auto_review') {
+          const status = new Map([
+            ['自动通过', 'approved'],
+            ['自动拒绝', 'denied'],
+            ['审批超时', 'timedOut'],
+            ['审批中止', 'aborted'],
+          ]).get(prompt);
+          if (status) {
+            const action = { type: 'command', command: 'private command' };
+            event('item/autoApprovalReview/started', { action, review: { status: 'inProgress' } });
+            event('item/autoApprovalReview/completed', {
+              action,
+              review: { status, rationale: 'private rationale' },
+            });
+          }
+        }
         if (prompt === '断线') {
           client.close();
           return;

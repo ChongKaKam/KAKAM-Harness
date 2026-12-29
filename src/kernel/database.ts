@@ -823,6 +823,19 @@ export class Database extends Service {
         'CREATE INDEX IF NOT EXISTS idx_project_artifacts ON production_artifacts(user_id,project_id) WHERE project_id IS NOT NULL',
       );
     });
+    this.transaction(() => {
+      const columns = new Set(
+        this.all<{ name: string }>('PRAGMA table_info(codex_turns)').map((column) => column.name),
+      );
+      if (!columns.has('requested_effort'))
+        this.connection.exec('ALTER TABLE codex_turns ADD COLUMN requested_effort TEXT');
+      if (!columns.has('effort'))
+        this.connection.exec('ALTER TABLE codex_turns ADD COLUMN effort TEXT');
+      if (!columns.has('approvals_reviewer'))
+        this.connection.exec(
+          "ALTER TABLE codex_turns ADD COLUMN approvals_reviewer TEXT NOT NULL DEFAULT 'user' CHECK(approvals_reviewer IN ('user','auto_review'))",
+        );
+    });
     ctx.on('dispose', () => this.connection.close());
   }
   all<T>(sql: string, ...params: SQLInputValue[]): T[] {

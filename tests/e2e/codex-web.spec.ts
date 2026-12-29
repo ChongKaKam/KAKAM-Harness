@@ -112,6 +112,61 @@ test('approvals survive reload, conversations keep their drafts and stopping int
   await fits(page);
 });
 
+test('model-specific efforts and approval modes persist per thread and show native review outcomes', async ({
+  page,
+}, info) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await startProject(page, '执行设置 ' + info.project.name);
+  const model = page.getByRole('combobox', { name: 'Codex 模型' });
+  const effort = page.getByRole('combobox', { name: 'Codex 思考程度' });
+  const reviewer = page.getByRole('combobox', { name: 'Codex 审批方式' });
+  await expect(reviewer).toHaveValue('user');
+  await expect(effort.locator('option').first()).toHaveText('默认（中）');
+  await effort.selectOption('persistent');
+  await expect(page.getByText(/持续思考可能消耗更多额度/)).toBeVisible();
+  await model.selectOption('mock-b');
+  await expect(effort).toHaveValue('');
+  await expect(effort.locator('option')).toHaveText(['默认（低）', '低 · low', '高 · high']);
+  await effort.selectOption('high');
+  await model.selectOption('mock-a');
+  await expect(effort).toHaveValue('high');
+  await reviewer.selectOption('auto_review');
+  await expect(page.getByText(/获批后可能在项目沙箱外执行/)).toBeVisible();
+  await fits(page);
+  await send(page, '自动通过');
+  const byline = page.locator('.cw-byline').first();
+  await expect(byline).toContainText('思考 · 高');
+  await expect(byline).toContainText('自动审批');
+  await page.getByText(/查看过程/).click();
+  await expect(page.getByText('自动审批 · 命令已通过')).toBeVisible();
+  await page.reload();
+  await expect(model).toHaveValue('mock-a');
+  await expect(effort).toHaveValue('high');
+  await expect(reviewer).toHaveValue('auto_review');
+  await send(page, '审批');
+  await expect(page.getByRole('region', { name: '操作审批' })).toContainText('ls -l');
+  for (const control of [model, effort, reviewer]) await expect(control).toBeDisabled();
+  await page.getByRole('button', { name: '拒绝', exact: true }).click();
+  await expect(reviewer).toBeEnabled();
+  await page.getByRole('button', { name: '新建 Codex 对话' }).click();
+  await expect(model).toHaveValue('');
+  await expect(effort).toHaveValue('');
+  await expect(reviewer).toHaveValue('user');
+  await page.getByRole('button', { name: '切换项目对话' }).click();
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: /自动通过/ })
+    .click();
+  await expect(reviewer).toHaveValue('auto_review');
+  await reviewer.selectOption('user');
+  await effort.selectOption('');
+  await send(page, '恢复默认');
+  await expect(page.locator('.cw-byline').last()).toContainText('思考 · 中');
+  await expect(page.locator('.cw-byline').last()).toContainText('手动审批');
+  await expect(byline).toContainText('自动审批');
+  await fits(page);
+});
+
 test('large text, explicit local upload through relay and non-destructive project archiving', async ({
   page,
 }, info) => {

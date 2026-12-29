@@ -5,10 +5,10 @@ import { HttpError, requireAdmin } from '../../kernel/http';
 import { DEFAULT_MAX_CONCURRENT_CHATS } from '../chat/limits';
 import { productionLimits } from '../llm-production/types';
 import type { CodexConfig } from './config';
-import { CodexRpc, safeError, modelId } from './rpc';
+import { CodexRpc, safeError, modelId, effortId } from './rpc';
 import { CodexRun } from './run';
 import { CodexStore } from './store';
-import type { CodexConnection, CodexTurn } from './types';
+import { codexReviewers, type CodexConnection, type CodexTurn } from './types';
 import { manifest } from './manifest';
 export { manifest };
 
@@ -29,6 +29,8 @@ const submission = z.strictObject({
   requestId: id,
   prompt: z.string().trim().min(1).max(100_000),
   model: modelId.optional(),
+  effort: effortId.optional(),
+  approvalsReviewer: z.enum(codexReviewers).default('user'),
 });
 
 function owner(config?: CodexConfig): RequestHandler {
@@ -220,13 +222,13 @@ export function createCodexFeature(
       });
       router.post(threads + '/turns', (req, res) => {
         if (stopped) throw new HttpError(503, 'Codex Web 正在停止');
-        const { requestId, prompt, model } = submission.parse(req.body);
+        const { requestId, prompt, ...options } = submission.parse(req.body);
         const { turn, thread, replayed } = store.begin(
           req.user!.id,
           id.parse(req.params.threadId),
           requestId,
           prompt,
-          model,
+          options,
           maxConcurrent,
         );
         if (!replayed) {

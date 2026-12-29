@@ -2,15 +2,17 @@ import { randomUUID } from 'node:crypto';
 import type { Context } from 'cordis';
 import { HttpError } from '../../kernel/http';
 import { ProjectFiles } from '../llm-production/project-files';
-import type { CodexHistory, CodexProject, CodexThread, CodexTurn } from './types';
+import type { CodexHistory, CodexProject, CodexThread, CodexTurn, CodexOptions } from './types';
 
 interface StoredThread extends Omit<CodexThread, 'running'> {
   remoteId: string | null;
   archived: number;
 }
 type StoredTurn = Omit<CodexTurn, 'activity'> & { activity: string };
+const requestFields = `id,thread_id AS threadId,prompt,requested_model AS requestedModel,
+  requested_effort AS requestedEffort,approvals_reviewer AS approvalsReviewer`;
 const fields =
-  'id,thread_id AS threadId,prompt,response,model,activity,status,error,created_at AS createdAt';
+  requestFields + ',response,model,effort,activity,status,error,created_at AS createdAt';
 const now = () => new Date().toISOString();
 const toTurn = (row: StoredTurn): CodexTurn => ({ ...row, activity: JSON.parse(row.activity) });
 
@@ -162,17 +164,17 @@ export class CodexStore {
     threadId: string,
     requestId: string,
     prompt: string,
-    model: string | undefined,
+    { model, effort, approvalsReviewer }: CodexOptions,
     maxConcurrent: number,
   ) {
     const thread = this.thread(userId, threadId);
-    const existing = this.ctx.db.get<{
-      id: string;
-      threadId: string;
-      prompt: string;
-      requestedModel: string | null;
-    }>(
-      'SELECT id,thread_id AS threadId,prompt,requested_model AS requestedModel FROM codex_turns WHERE user_id=? AND request_id=?',
+    const existing = this.ctx.db.get<
+      Pick<
+        CodexTurn,
+        'id' | 'threadId' | 'prompt' | 'requestedModel' | 'requestedEffort' | 'approvalsReviewer'
+      >
+    >(
+      `SELECT ${requestFields} FROM codex_turns WHERE user_id=? AND request_id=?`,
       userId,
       requestId,
     );
@@ -180,7 +182,9 @@ export class CodexStore {
       if (
         existing.threadId !== threadId ||
         existing.prompt !== prompt ||
-        existing.requestedModel !== (model ?? null)
+        existing.requestedModel !== (model ?? null) ||
+        existing.requestedEffort !== (effort ?? null) ||
+        existing.approvalsReviewer !== approvalsReviewer
       )
         throw new HttpError(409, '这个请求标识已用于不同内容');
       return { turn: this.turn(userId, existing.id), thread, replayed: true };
@@ -215,8 +219,8 @@ export class CodexStore {
         thread.projectId,
       );
       this.ctx.db.run(
-        `INSERT INTO codex_turns(id,user_id,thread_id,request_id,prompt,requested_model,model,status,created_at)
-        VALUES(?,?,?,?,?,?,?,'running',?)`,
+        `INSERT INTO codex_turns(id,user_id,thread_id,request_id,prompt,requested_model,model,requested_effort,approvals_reviewer,status,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,'running',?)`,
         id,
         userId,
         threadId,
@@ -224,6 +228,8 @@ export class CodexStore {
         prompt,
         model ?? null,
         model ?? null,
+        effort ?? null,
+        approvalsReviewer,
         time,
       );
     });
@@ -232,11 +238,12 @@ export class CodexStore {
 
   checkpoint(userId: string, turn: CodexTurn) {
     this.ctx.db.run(
-      `UPDATE codex_turns SET response=?,activity=?,model=?,status=?,error=?
+      `UPDATE codex_turns SET response=?,activity=?,model=?,effort=?,status=?,error=?
       WHERE id=? AND user_id=? AND thread_id=? AND status='running'`,
       turn.response,
       JSON.stringify(turn.activity),
       turn.model,
+      turn.effort,
       turn.status,
       turn.error,
       turn.id,

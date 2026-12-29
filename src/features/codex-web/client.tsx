@@ -293,9 +293,7 @@ function Workbench({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [revision, reloadFiles] = useState(0);
-  const [draft, setCurrent] = useState<Draft>(
-    () => drafts.get(thread.id) ?? { prompt: '', model: '' },
-  );
+  const [draft, setCurrent] = useState<Draft>(() => drafts.get(thread.id) ?? { prompt: '' });
   const input = useRef<HTMLTextAreaElement>(null);
   const relay = features.some((f) => f.id === 'relay' && f.enabled);
   const setDraft = (next: Draft) => {
@@ -304,7 +302,7 @@ function Workbench({
   };
   const refer = (path: string) => {
     setDraft({
-      model: draft.model,
+      options: draft.options,
       prompt:
         (draft.prompt ? draft.prompt + '\n' : '') + '请读取项目文件 ' + JSON.stringify(path) + ' ',
     });

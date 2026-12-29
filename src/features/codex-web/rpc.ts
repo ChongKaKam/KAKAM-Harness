@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { APP_VERSION } from '../../shared/version';
 import { HttpError } from '../../kernel/http';
 import type { CodexConfig } from './config';
-import type { CodexConnection } from './types';
+import { codexEfforts, type CodexConnection, type CodexModel } from './types';
 
 const message = z.object({
   id: z.union([z.string(), z.number()]).optional(),
@@ -16,6 +16,7 @@ const message = z.object({
 export type RpcEvent = z.infer<typeof message>;
 export const modelId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
 export const remoteId = z.string().min(1).max(256);
+export const effortId = z.enum(codexEfforts);
 export const disconnected = 'Codex 连接已断开，请检查 Monitor。未自动重发，远端任务可能仍在执行。';
 
 export function safeError(error: unknown) {
@@ -160,7 +161,11 @@ export class CodexRpc {
   async inspect(): Promise<CodexConnection> {
     await this.connect();
     const plan = await this.account();
-    const models = new Map<string, { id: string; name: string }>();
+    return { configured: true, connected: true, plan, models: await this.models() };
+  }
+
+  async models(): Promise<CodexModel[]> {
+    const models = new Map<string, CodexModel>();
     let cursor: string | undefined;
     for (let i = 0; i < 20; i++) {
       const page = z
@@ -170,22 +175,33 @@ export class CodexRpc {
               model: modelId,
               displayName: z.string().optional(),
               hidden: z.boolean().optional(),
+              isDefault: z.boolean().optional(),
+              defaultReasoningEffort: z.string().nullish(),
+              supportedReasoningEfforts: z
+                .array(z.object({ reasoningEffort: z.string() }))
+                .nullish(),
             }),
           ),
           nextCursor: z.string().nullish(),
         })
         .parse(await this.request('model/list', { limit: 100, includeHidden: false, cursor }));
       for (const entry of page.data) {
-        if (!entry.hidden)
-          models.set(entry.model, {
-            id: entry.model,
-            name: (entry.displayName || entry.model).slice(0, 120),
-          });
+        if (entry.hidden) continue;
+        const efforts = codexEfforts.filter((value) =>
+          entry.supportedReasoningEfforts?.some((option) => option.reasoningEffort === value),
+        );
+        models.set(entry.model, {
+          id: entry.model,
+          name: (entry.displayName || entry.model).slice(0, 120),
+          isDefault: entry.isDefault === true,
+          efforts,
+          defaultEffort: efforts.find((value) => value === entry.defaultReasoningEffort) ?? null,
+        });
       }
       if (!page.nextCursor || page.nextCursor === cursor) break;
       cursor = page.nextCursor;
     }
-    return { configured: true, connected: true, plan, models: [...models.values()] };
+    return [...models.values()];
   }
 
   close(error?: Error) {
