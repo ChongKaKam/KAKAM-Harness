@@ -29,12 +29,178 @@
   padding: 0;
 }
 
-.openai-gateway-keys li {
+.openai-gateway-keys > li {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: var(--space-3);
   overflow-wrap: anywhere;
+}
+.openai-gateway-keys > li + li {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--line);
+}
+.openai-gateway-keys p {
+  margin: var(--space-1) 0 0;
+}
+.openai-gateway-keys .gateway-pool-actions {
+  flex: none;
+}
+.gateway-path,
+.gateway-path > li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.gateway-path {
+  padding: 0;
+  margin: var(--space-2) 0 0;
+  list-style: none;
+  font-size: var(--font-caption);
+}
+.gateway-path > li + li::before {
+  content: '→';
+  color: var(--muted);
+}
+.gateway-path > li > span:first-child {
+  background: var(--soft);
+  border-radius: var(--radius-control);
+  padding: var(--space-1) var(--space-2);
+  font-weight: 500;
+}
+.gateway-path > li[data-priority='true'] > span:first-child {
+  background: var(--ink);
+  color: var(--surface);
+}
+.gateway-keys-section {
+  display: grid;
+  gap: var(--space-4);
+  margin-bottom: var(--space-4);
+}
+.gateway-keys-section :is(h3, p),
+.gateway-cycle-editor :is(h3, p),
+.gateway-config-heading {
+  margin: 0;
+}
+.gateway-keys-section h2 + p {
+  margin-top: var(--space-1);
+}
+.gateway-upstream-grid {
+  display: grid;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 284px), 1fr));
+  gap: var(--space-4);
+}
+.gateway-upstream {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  align-self: start;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gateway-upstream-title,
+.gateway-card-footer,
+.gateway-card-controls,
+.gateway-card-action {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.gateway-upstream-title,
+.gateway-card-footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.gateway-upstream-title h3 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gateway-upstream .gateway-cycle-meter {
+  padding-block: var(--space-1);
+}
+.gateway-card-controls {
+  margin-left: auto;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.gateway-card-action {
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--font-caption);
+  border: none;
+  cursor: pointer;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+}
+.gateway-card-action:hover,
+.gateway-card-action[aria-expanded='true'] {
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+.gateway-card-action[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.gateway-cycle-detail {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: var(--space-3);
+}
+.gateway-cycle-detail dl {
+  margin: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.gateway-cycle-detail dl > div {
+  display: grid;
+  grid-template-columns: 5em minmax(0, 1fr);
+  gap: var(--space-1);
+}
+.gateway-cycle-detail dt {
+  color: var(--muted);
+}
+.gateway-cycle-detail dd {
+  margin: 0;
+}
+.gateway-cycle-detail .button {
+  justify-self: start;
+}
+@media (max-width: 760px) {
+  .gateway-card-action {
+    min-height: 44px;
+  }
+}
+.gateway-cycle-editor {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  background: var(--surface-alt);
+  border-radius: var(--radius-panel);
+}
+.gateway-cycle-editor h3,
+.gateway-config-heading,
+.gateway-upstream h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-heading-small);
+}
+.gateway-pool-dialog .gateway-cycle-editor :is(input, select) {
+  background-color: var(--surface);
+}
+.gateway-cycle-editor > label {
+  margin-top: var(--space-1);
+}
+.gateway-config-heading {
+  margin-top: var(--space-2);
 }
 
 .openai-gateway-secret {
@@ -153,8 +319,14 @@
   .gateway-pool-pair {
     grid-template-columns: minmax(0, 1fr);
   }
-  .openai-gateway-keys li {
+  .openai-gateway-keys > li {
     flex-wrap: wrap;
+  }
+  .openai-gateway-panel {
+    padding: var(--space-4);
+  }
+  .gateway-cycle-editor {
+    padding: var(--space-3);
   }
 }
 

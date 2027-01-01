@@ -44,8 +44,14 @@ export function recordRefusal(db: Database, device: GatewayDevice, error: unknow
 }
 
 export function readDeviceActivity(db: Database, owner: string, since: number, until: number) {
-  return db.all<DeviceActivity>(
+  const rows = db.all<
+    Omit<DeviceActivity, 'upstreamOrder' | 'allowCustomUpstreams'> & {
+      upstreamOrder: string;
+      allowCustomUpstreams: number;
+    }
+  >(
     `SELECT k.id,k.name,k.route_group AS routeGroup,k.fixed_upstream_id AS fixedUpstreamId,
+      k.upstream_order AS upstreamOrder,k.allow_custom_upstreams AS allowCustomUpstreams,
       c.occurred_at AS checkedAt,m.occurred_at AS listedAt,b.occurred_at AS blockedAt,
       b.http_status AS blockStatus,b.reason AS blockReason,
       MAX(a.started_at) AS lastDispatchAt,
@@ -69,6 +75,11 @@ export function readDeviceActivity(db: Database, owner: string, since: number, u
     until,
     owner,
   );
+  return rows.map((row): DeviceActivity => ({
+    ...row,
+    upstreamOrder: JSON.parse(row.upstreamOrder),
+    allowCustomUpstreams: Boolean(row.allowCustomUpstreams),
+  }));
 }
 
 // Limit per upstream so a busy key cannot push its quieter siblings off the list.

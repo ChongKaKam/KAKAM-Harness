@@ -1,4 +1,11 @@
+export const officialBaseUrl = 'https://api.openai.com/v1';
+export type UpstreamSource = 'official' | 'custom';
+export const upstreamSource = (baseUrl: string): UpstreamSource =>
+  baseUrl === officialBaseUrl ? 'official' : 'custom';
+
 export interface PoolUpstream {
+  baseUrl: string;
+  source: UpstreamSource;
   id: string;
   name: string;
   organization: string;
@@ -8,7 +15,8 @@ export interface PoolUpstream {
   models: string[];
   weight: number;
   monthlyBudgetUsd: number | null;
-  budgetMode: 'warn' | 'enforce';
+  resetDay: number | null;
+  budgetMode: 'warn' | 'metered' | 'enforce';
   enabled: boolean;
   state: 'ready' | 'exhausted' | 'invalid' | 'cooldown';
   stateReason: string | null;
@@ -51,9 +59,12 @@ export interface PoolDevice {
   prefix: string;
   routeGroup: string;
   fixedUpstreamId: string | null;
+  upstreamOrder: string[];
+  allowCustomUpstreams: boolean;
 }
 
 export interface KeyAccount {
+  source: UpstreamSource;
   id: string;
   name: string;
   routeGroup: string;
@@ -68,6 +79,11 @@ export interface KeyAccount {
   monthIncompleteCalls: number;
   monthCostUsd: number | null;
   budgetUsd: number | null;
+  resetDay: number | null;
+  cycleStartedAt: number;
+  nextResetAt: number;
+  organizationRemainingUsd: number | null;
+  organizationPaused: boolean;
   budgetMode: PoolUpstream['budgetMode'];
   remainingBudgetUsd: number | null;
   pendingCalls: number;

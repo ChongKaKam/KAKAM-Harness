@@ -4,21 +4,21 @@
 
 ## 阅读地图
 
-| 文档                                                   | 负责回答的问题                                                       |
-| ------------------------------------------------------ | -------------------------------------------------------------------- |
-| [README](../README.md)                                 | 用户如何运行、配置、部署、备份这个应用？                             |
-| [AGENTS.md](../AGENTS.md)                              | 模型和开发者工作时必须保持哪些边界、如何验证和交付？                 |
-| 本文                                                   | 代码在哪里、改哪一层、怎样同步规范与版本？                           |
-| [OpenAI 转发密钥池](OPENAI_GATEWAY_KEY_POOL_DESIGN.md) | 会话如何选路、何时欠费切换、本地 Token 估算和手工余额如何记账？      |
-| [ARCHITECTURE.md](ARCHITECTURE.md)                     | 引擎、平台、服务、请求、数据与后台生成如何协作？                     |
-| [FEATURES.md](FEATURES.md)                             | 如何添加一个包含 server / client 的功能，如何扩展服务与 Adapter？    |
-| [UI_GUIDE.md](UI_GUIDE.md)                             | 如何新增 UI 组件并继承颜色、字号、布局与交互规范？                   |
-| [RELEASE.md](RELEASE.md)                               | 如何规范提交、推送并把指定提交安全部署到当前远端服务器？             |
-| [CONTEXT_MANAGER.md](CONTEXT_MANAGER.md)               | 自动压缩、轨迹摘要、用户设置、缓存与手动摘要 API                     |
-| [HARNESS.md](HARNESS.md)                               | 新会话资料隔离、工作区工具、发布和指定版本授权、运行与搜索怎样协作？ |
-| [MEMORY_API.md](MEMORY_API.md)                         | 三层记忆的 HTTP API、输入限制、权限、幂等、索引和操作状态            |
-| [MEMORY_AGENTS.md](MEMORY_AGENTS.md)                   | 如何新增带配套设置 UI 的记忆策略 / Agent，如何复用托管模型调用？     |
-| [MEMORY_DATABASE.md](MEMORY_DATABASE.md)               | 如何接入共享 PostgreSQL、迁移、诊断、备份与恢复？                    |
+| 文档                                                  | 负责回答的问题                                                       |
+| ----------------------------------------------------- | -------------------------------------------------------------------- |
+| [README](../README.md)                                | 用户如何运行、配置、部署、备份这个应用？                             |
+| [AGENTS.md](../AGENTS.md)                             | 模型和开发者工作时必须保持哪些边界、如何验证和交付？                 |
+| 本文                                                  | 代码在哪里、改哪一层、怎样同步规范与版本？                           |
+| [Codex 转发密钥池](OPENAI_GATEWAY_KEY_POOL_DESIGN.md) | 会话如何选路、何时欠费切换、本地 Token 估算和手工余额如何记账？      |
+| [ARCHITECTURE.md](ARCHITECTURE.md)                    | 引擎、平台、服务、请求、数据与后台生成如何协作？                     |
+| [FEATURES.md](FEATURES.md)                            | 如何添加一个包含 server / client 的功能，如何扩展服务与 Adapter？    |
+| [UI_GUIDE.md](UI_GUIDE.md)                            | 如何新增 UI 组件并继承颜色、字号、布局与交互规范？                   |
+| [RELEASE.md](RELEASE.md)                              | 如何规范提交、推送并把指定提交安全部署到当前远端服务器？             |
+| [CONTEXT_MANAGER.md](CONTEXT_MANAGER.md)              | 自动压缩、轨迹摘要、用户设置、缓存与手动摘要 API                     |
+| [HARNESS.md](HARNESS.md)                              | 新会话资料隔离、工作区工具、发布和指定版本授权、运行与搜索怎样协作？ |
+| [MEMORY_API.md](MEMORY_API.md)                        | 三层记忆的 HTTP API、输入限制、权限、幂等、索引和操作状态            |
+| [MEMORY_AGENTS.md](MEMORY_AGENTS.md)                  | 如何新增带配套设置 UI 的记忆策略 / Agent，如何复用托管模型调用？     |
+| [MEMORY_DATABASE.md](MEMORY_DATABASE.md)              | 如何接入共享 PostgreSQL、迁移、诊断、备份与恢复？                    |
 
 推荐先读本页的项目结构，再实际打开 `src/features/prompts/`；它是包含私人卡片、设置页和按需模型调用的完整插件实例。涉及登录、模型授权或流式生成时，再读对应 feature 和测试。
 
@@ -210,7 +210,7 @@ Skill 库兼容回归位于 `tests/prompts.test.ts`（编辑、标签校验、�
 
 Skill 文档读取与工具循环回归在 `tests/skills.test.ts`，模型工具夹具在 `tests/skill-provider-fixture.ts`，覆盖两种文本协议、版本绑定、读取权限、累计用量、断线、停用和停止。迁移覆盖在 `tests/kernel.test.ts`，浏览器在 `tests/e2e/skills.spec.ts`；原提示词用例继续验证兼容接口和管理页面。后续执行环境的工作范围集中在 [Skill TODO](SKILLS_TODO.md)，这些能力尚未实现。
 
-OpenAI 转发改动使用 `./node_modules/.bin/tsx --test tests/openai-gateway*.test.ts`。终端脚本使用 `python3 -B -m unittest discover -s tests -p test_codex_terminal_installer.py`。构建后用 `./node_modules/.bin/playwright test tests/e2e/openai-gateway-*.spec.ts` 验证设置、看板和双设备从出站到余额的链路。测试只用临时数据库、模拟上游和测试设备。
+Codex 转发改动使用 `./node_modules/.bin/tsx --test tests/openai-gateway*.test.ts`。终端脚本使用 `python3 -B -m unittest discover -s tests -p test_codex_terminal_installer.py`。构建后用 `./node_modules/.bin/playwright test tests/e2e/openai-gateway-*.spec.ts` 验证设置、看板和双设备从出站到余额的链路。测试只用临时数据库、模拟上游和测试设备。
 
 信息中转站的针对性回归为 `npx tsx --test tests/relay.test.ts`，覆盖账户隔离、分段上传和重试、大小限制、正文和附件独立到期与持久化、清理、启停、旧库升级与重启保存。构建后运行 `npx playwright test tests/e2e/relay.spec.ts` 验证 Markdown 及附件操作与桌面 / 手机布局。使用临时 SQLite 和临时文件目录，不调用模型。
 

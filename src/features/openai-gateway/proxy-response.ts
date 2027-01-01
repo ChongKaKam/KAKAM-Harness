@@ -10,6 +10,7 @@ export interface RelayResult {
   cachedInputTokens: number | null;
   providerError?: string;
   initialRejection?: boolean;
+  canRetry?: (failure: UpstreamFailure) => boolean;
   onProgress?: () => void;
   endedAt?: number;
   terminal?: boolean;
@@ -64,29 +65,63 @@ export function sdkError(status: number, message: string, providerCode?: unknown
   return { error: { message, type, param: null, code } };
 }
 
-function observe(payload: Record<string, any>, result: RelayResult) {
-  if (
+function emptyOutput(value: Record<string, any>) {
+  return (
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    value.usage == null &&
+    value.choices == null &&
+    value.item == null &&
+    value.delta == null &&
+    value.content == null &&
+    value.output_text == null &&
+    value.function_call == null &&
+    value.tool_calls == null &&
+    (value.output == null || (Array.isArray(value.output) && !value.output.length))
+  );
+}
+
+function emptyStart(payload: Record<string, any>) {
+  const response = payload.response;
+  return (
+    (payload.type === 'response.created' || payload.type === 'response.in_progress') &&
+    response &&
+    !response.error &&
+    (response.status == null ||
+      response.status === 'in_progress' ||
+      response.status === 'queued') &&
+    emptyOutput(payload) &&
+    emptyOutput(response)
+  );
+}
+
+function failedResponse(payload: Record<string, any>) {
+  return (
     payload.error ||
+    payload.response?.error ||
+    payload.response?.status === 'failed' ||
     payload.type === 'error' ||
     payload.type === 'response.failed' ||
     payload.status === 'failed'
-  ) {
-    const code = payload.error?.code ?? payload.response?.error?.code ?? payload.code;
+  );
+}
+
+function observe(payload: Record<string, any>, result: RelayResult, beforeOutput = false) {
+  if (failedResponse(payload)) {
+    const error = payload.error ?? payload.response?.error;
+    const code = error?.code ?? payload.code ?? error?.type;
     if (upstreamCodes.has(code)) result.providerError = code;
-    // A bare error as the first data event may be an HTTP 200 quota refusal.
-    // A started generation (even one with no measured tokens) is never treated as free.
+    // A response id can also be allocated for a refusal. Require an explicit empty
+    // output list if the server has already created a response.
     const response = payload.response ?? payload;
     result.initialRejection =
-      !result.details &&
+      beforeOutput &&
       !result.usage &&
-      !response.usage &&
-      !payload.usage &&
-      !response.choices &&
-      !response.item &&
-      !response.delta &&
-      (!response.output || (Array.isArray(response.output) && !response.output.length)) &&
-      !response.created_at &&
-      !response.id;
+      (payload.type == null || payload.type === 'response.failed' || payload.type === 'error') &&
+      (response.status == null || response.status === 'failed') &&
+      emptyOutput(payload) &&
+      emptyOutput(response) &&
+      ((!response.created_at && !response.id) || Array.isArray(response.output));
   }
   const reported = payload.response?.usage ?? payload.usage;
   const cached =
@@ -135,7 +170,7 @@ function observe(payload: Record<string, any>, result: RelayResult) {
 }
 
 export async function readJSON(response: Response, onProgress?: () => void) {
-  if (!response.body) throw new HttpError(502, 'OpenAI returned an empty response.');
+  if (!response.body) throw new HttpError(502, 'The upstream returned an empty response.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let length = 0;
@@ -146,12 +181,13 @@ export async function readJSON(response: Response, onProgress?: () => void) {
       if (done) break;
       if (value.byteLength) onProgress?.();
       length += value.length;
-      if (length > maxPayload) throw new HttpError(502, 'OpenAI response exceeded the size limit.');
+      if (length > maxPayload)
+        throw new HttpError(502, 'The upstream response exceeded the size limit.');
       text += decoder.decode(value, { stream: true });
     }
     const payload = JSON.parse(text + decoder.decode());
     if (!payload || Array.isArray(payload) || typeof payload !== 'object')
-      throw new HttpError(502, 'OpenAI returned invalid JSON.');
+      throw new HttpError(502, 'The upstream returned invalid JSON.');
     return payload as Record<string, any>;
   } finally {
     void reader.cancel().catch(() => {});
@@ -170,6 +206,30 @@ function observeResponseOutput(output: unknown, completed: boolean, result: Rela
   if (completed || items.some((item) => typeof item?.type === 'string')) acceptedOutput(result);
 }
 
+function upstreamRequestId(response: Response) {
+  const id = response.headers.get('x-request-id');
+  return id && /^[\w.-]{1,200}$/.test(id) ? id : null;
+}
+
+function relayHeaders(response: Response, res: ExpressResponse) {
+  const requestId = upstreamRequestId(response);
+  if (requestId) res.set('x-request-id', requestId);
+  res.status(response.status);
+}
+
+function quotaRefusal(response: Response, result: RelayResult, streamError?: string) {
+  if (!result.canRetry || !result.initialRejection || result.usage) return;
+  const failure: UpstreamFailure = {
+    status: response.status,
+    code: result.providerError ?? null,
+    beforeGeneration: true,
+    requestId: upstreamRequestId(response),
+    retrySeconds: null,
+    streamError,
+  };
+  if (result.canRetry(failure)) return failure;
+}
+
 // Preserve complete event frames, including tool argument deltas and encrypted reasoning.
 // Only error frames are replaced, as providers can include fragments of credentials in errors.
 async function streamResponse(
@@ -179,14 +239,25 @@ async function streamResponse(
   signal: AbortSignal,
   responses: boolean,
 ) {
-  if (!response.body) throw new HttpError(502, 'OpenAI returned an empty stream.');
+  if (!response.body) throw new HttpError(502, 'The upstream returned an empty stream.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let terminal = false;
   let failed = false;
-  try {
+  // Delay only empty setup events. Do not commit the first upstream's response id,
+  // headers or sequence numbers if an immediate refusal can use a different key.
+  let pending: string | null = '';
+  const commit = () => {
+    if (pending === null || signal.aborted || res.destroyed) return;
+    relayHeaders(response, res);
     res.type('text/event-stream').set('X-Accel-Buffering', 'no').flushHeaders();
+    if (pending) res.write(pending);
+    pending = null;
+  };
+  // Bound both latency on slow providers and memory used by repeated metadata.
+  const openTimer = setTimeout(commit, 5000).unref();
+  try {
     for (;;) {
       const { value, done } = await reader.read();
       signal.throwIfAborted();
@@ -197,7 +268,7 @@ async function streamResponse(
       // and the possible split delimiter until there is a complete frame to parse.
       if (!done && !/\r?\n\r?\n/.test(buffer.slice(searchFrom))) {
         if (buffer.length > maxPayload)
-          throw new HttpError(502, 'OpenAI stream event exceeded the size limit.');
+          throw new HttpError(502, 'An upstream stream event exceeded the size limit.');
         continue;
       }
       const frames = buffer.split(/\r?\n\r?\n/);
@@ -207,41 +278,41 @@ async function streamResponse(
         buffer = '';
       }
       if (buffer.length > maxPayload)
-        throw new HttpError(502, 'OpenAI stream event exceeded the size limit.');
+        throw new HttpError(502, 'An upstream stream event exceeded the size limit.');
       for (let frame of frames) {
         if (frame.length > maxPayload)
-          throw new HttpError(502, 'OpenAI stream event exceeded the size limit.');
+          throw new HttpError(502, 'An upstream stream event exceeded the size limit.');
         const data = frame
           .split(/\r?\n/)
           .filter((line) => line.startsWith('data:'))
           .map((line) => line.slice(5).replace(/^ /, ''))
           .join('\n');
+        let setup = !data && frame.split(/\r?\n/).every((line) => !line || line.startsWith(':'));
         if (data.trim() === '[DONE]') {
           terminal = !responses;
           if (terminal) acceptedOutput(result);
         } else if (data) {
           const payload = JSON.parse(data);
-          observe(payload, result);
+          observe(payload, result, pending !== null);
           if (responses && payload.type === 'response.completed') terminal = true;
           if (responses && payload.type === 'response.incomplete') {
             terminal = true;
             failed = true;
           }
-          if (payload.error || payload.type === 'error' || payload.type === 'response.failed') {
+          if (failedResponse(payload)) {
             failed = terminal = true;
             const error = sdkError(
               502,
-              'OpenAI could not complete the request.',
-              payload.error?.code ?? payload.response?.error?.code ?? payload.code,
+              'The upstream could not complete the request.',
+              result.providerError,
             );
             frame = payload.type
               ? 'event: error\ndata: ' + JSON.stringify({ ...error.error, type: 'error' })
               : 'data: ' + JSON.stringify(error);
-          } else if (
-            responses &&
-            !payload.response?.error &&
-            payload.response?.status !== 'failed'
-          ) {
+            const refusal = quotaRefusal(response, result, frame);
+            if (refusal) return refusal;
+          } else if (responses) {
+            setup = emptyStart(payload);
             // An added item can precede cancellation. Record its exact opaque value if present.
             if (
               (payload.type === 'response.output_item.added' ||
@@ -262,6 +333,11 @@ async function streamResponse(
               );
           }
         }
+        if (pending !== null && setup && pending.length + frame.length < 512 * 1024) {
+          pending += frame + '\n\n';
+          continue;
+        }
+        commit();
         const canWrite = res.write(frame + '\n\n');
         if (terminal) {
           // SDKs close after the final event. Account for it immediately instead of
@@ -275,8 +351,9 @@ async function streamResponse(
       }
       if (done) break;
     }
-    throw new HttpError(502, 'OpenAI closed the stream before the final event.');
+    throw new HttpError(502, 'The upstream closed the stream before the final event.');
   } finally {
+    clearTimeout(openTimer);
     // The terminal event or stream failure precedes releasing the upstream reader.
     result.endedAt ??= performance.now();
     // Reader cleanup can stall after a terminal frame. The ledger must not depend on it.
@@ -291,6 +368,7 @@ export interface UpstreamFailure {
   retrySeconds: number | null;
   requestId: string | null;
   beforeGeneration: boolean;
+  streamError?: string;
 }
 
 export async function readFailure(
@@ -307,12 +385,10 @@ export async function readFailure(
       observe(payload, result);
       beforeGeneration =
         !!payload.error &&
-        !payload.usage &&
         !payload.response &&
-        !payload.choices &&
-        !payload.output &&
-        !payload.item &&
-        !payload.delta;
+        !payload.id &&
+        !payload.created_at &&
+        emptyOutput(payload);
       const value = payload.error?.code ?? payload.error?.type;
       if (upstreamCodes.has(value)) code = value;
     } catch {
@@ -325,25 +401,32 @@ export async function readFailure(
     const until = Date.parse(retry);
     if (Number.isFinite(until)) seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
   }
-  const requestId = response.headers.get('x-request-id');
   return {
     status: response.status >= 400 ? response.status : 502,
     code,
     retrySeconds: seconds,
     beforeGeneration,
-    requestId: requestId && /^[\w.-]{1,200}$/.test(requestId) ? requestId : null,
+    requestId: upstreamRequestId(response),
   };
 }
 
 export function sendFailure(res: ExpressResponse, failure: UpstreamFailure) {
   if (failure.retrySeconds !== null) res.set('Retry-After', String(failure.retrySeconds));
   if (failure.requestId) res.set('x-request-id', failure.requestId);
+  if (failure.streamError) {
+    res.status(200).type('text/event-stream').set('X-Accel-Buffering', 'no');
+    res.end(failure.streamError + '\n\n');
+    return;
+  }
+  const status = failure.status === 200 ? 429 : failure.status;
   res
-    .status(failure.status)
+    .status(status)
     .json(
       sdkError(
-        failure.status,
-        `OpenAI rejected the request (HTTP ${failure.status}).`,
+        status,
+        failure.status === 200
+          ? 'The upstream rejected the request because the available quota was exhausted.'
+          : `The upstream rejected the request (HTTP ${status}).`,
         failure.code,
       ),
     );
@@ -356,20 +439,22 @@ export async function relayResponse(
   signal: AbortSignal,
   responses: boolean,
 ) {
-  const requestId = response.headers.get('x-request-id');
-  if (requestId && /^[\w.-]{1,200}$/.test(requestId)) res.set('x-request-id', requestId);
   const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
-  res.status(response.status);
   if (contentType === 'text/event-stream')
     return streamResponse(response, res, result, signal, responses);
   if (contentType !== 'application/json') {
     await response.body?.cancel().catch(() => {});
-    throw new HttpError(502, 'OpenAI returned an unsupported response type.');
+    throw new HttpError(502, 'The upstream returned an unsupported response type.');
   }
   const payload = await readJSON(response, result.onProgress);
-  observe(payload, result);
-  if (payload.error || payload.status === 'failed')
-    throw new HttpError(502, 'OpenAI could not complete the request.');
+  signal.throwIfAborted();
+  observe(payload, result, true);
+  if (failedResponse(payload)) {
+    const refusal = quotaRefusal(response, result);
+    if (refusal) return refusal;
+    throw new HttpError(502, 'The upstream could not complete the request.');
+  }
+  relayHeaders(response, res);
   if (responses) observeResponseOutput(payload.output, payload.status === 'completed', result);
   else if (Array.isArray(payload.choices) && payload.choices.length) acceptedOutput(result);
   result.terminal = true;

@@ -117,11 +117,15 @@ test('administrator manages a pool, calibrates a budget and binds a device', asy
   await dialog.getByLabel('OpenAI 组织 ID').fill(organization);
   await dialog.getByLabel('路由组', { exact: true }).fill(group);
   await dialog.getByLabel('月预算（USD）').fill('20');
+  await expect(dialog.getByLabel('每月重置日')).toHaveValue('1');
+  await expect(dialog.getByLabel('预算用尽时')).toHaveValue('metered');
+  await dialog.getByLabel('每月重置日').selectOption('31');
   await dialog.getByLabel('预算用尽时').selectOption('enforce');
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
   await page.getByRole('button', { name: `编辑 ${upstream}` }).click();
   await expect(dialog.getByLabel('替换 OpenAI 密钥（留空沿用）')).toBeEmpty();
   await expect(dialog.getByLabel('月预算（USD）')).toHaveValue('20');
+  await expect(dialog.getByLabel('每月重置日')).toHaveValue('31');
   await page.route('**/api/admin/openai-gateway/upstreams/*/test', (route) =>
     route.fulfill({ json: { models: ['fixture-model'] } }),
   );
@@ -152,6 +156,8 @@ test('administrator manages a pool, calibrates a budget and binds a device', asy
   await dialog.getByRole('button', { name: '完成' }).click();
   await page.getByRole('button', { name: `配置 ${device} 路由` }).click();
   await expect(dialog.getByLabel('可用路由组')).toHaveValue(group);
+  await expect(dialog.getByRole('radio', { name: '主备顺序' })).toBeChecked();
+  await dialog.getByRole('radio', { name: '固定上游' }).check();
   await dialog.getByLabel('上游分配').selectOption({ label: upstream });
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
   await expect(page.getByText(`路由组 ${group} · 固定 ${upstream}`)).toBeVisible();
@@ -174,15 +180,45 @@ test('administrator manages a pool, calibrates a budget and binds a device', asy
   await dialog
     .getByLabel('OpenAI 密钥', { exact: true })
     .fill('fixture-distinct-' + info.project.name);
+  await dialog.getByLabel('路由组', { exact: true }).fill(group);
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  const expand = page.getByRole('button', { name: independent + ' 的详情' });
+  await expect(expand).toBeVisible();
+  await expect(page.getByRole('button', { name: `设置 ${independent} 的起算余额` })).toHaveCount(0);
+  const configure = page.getByRole('button', { name: `配置 ${device} 路由` });
+  await configure.click();
+  await expect(dialog.getByRole('radio', { name: '固定上游' })).toBeChecked();
+  await dialog.getByRole('radio', { name: '主备顺序' }).check();
+  const order = dialog.getByRole('list', { name: '主备顺序' }).getByRole('listitem');
+  await expect(order).toHaveCount(2);
+  await expect(order.first()).toContainText(upstream);
+  await dialog.getByRole('button', { name: `移出顺序 ${independent}` }).click();
+  await expect(order).toHaveCount(1);
+  await dialog.getByRole('button', { name: `加入顺序 ${independent}` }).click();
+  await dialog.getByRole('button', { name: `上移 ${independent}` }).press('Enter');
+  await expect(order.first()).toContainText(independent);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.reload();
+  const savedRoute = page.getByRole('list', { name: device + ' 的主备顺序' });
+  await expect(savedRoute.getByRole('listitem').first()).toContainText(independent + ' · 优先');
+  await expect(savedRoute.getByRole('listitem').last()).toContainText('组织余额过期，已暂停');
+  await configure.click();
+  await expect(dialog.getByRole('radio', { name: '主备顺序' })).toBeChecked();
+  await expect(order.first()).toContainText(independent);
+  await expect(order.last()).toContainText(upstream);
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await expand.click();
   await page.getByRole('button', { name: `设置 ${independent} 的起算余额` }).click();
+  await expect(dialog).toContainText('估算余额就是 $88');
   await dialog.getByLabel('起算余额（USD）').fill('34.56');
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
   await expect(page.getByText(/估算余额 \$34\.56/).first()).toBeVisible();
   await page.getByRole('link', { name: '查看转发看板' }).click();
-  await expect(page.getByRole('article', { name: independent + ' 的费用' })).toContainText(
-    '$34.56',
-  );
+  const costs = page.getByRole('article', { name: independent + ' 的费用' });
+  await costs.getByText('费用详情', { exact: true }).click();
+  await expect(costs.getByText(/独立估算余额/)).toBeVisible();
+  await expect(costs).toContainText('$34.56');
   const report = page.getByRole('region', { name: '上游密钥报表' });
   await expect(report.getByRole('heading', { name: organization })).toBeVisible();
   await expect(
@@ -197,6 +233,84 @@ test('administrator manages a pool, calibrates a budget and binds a device', asy
   await expect(report.getByText('当前可用预算', { exact: true })).toBeVisible();
   await page.getByRole('link', { name: '返回转发设置' }).click();
   await expect(page.getByRole('link', { name: '查看转发看板' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(
+    true,
+  );
+});
+
+test('a custom provider has its own secret, compact source card and explicit device authorization', async ({
+  page,
+}, info) => {
+  await useFixtureSession(page);
+  const suffix = info.project.name;
+  const name = '兼容服务 ' + suffix;
+  const device = '构建机 ' + suffix;
+  const group = 'compatible-' + suffix;
+  const baseUrl = 'https://relay.example.test/team/v1';
+  const secret = 'fixture-custom-' + suffix;
+  await page.goto('/#/settings/openai-gateway');
+  await expect(page.getByRole('heading', { name: 'Codex 转发', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '添加上游密钥' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('OpenAI 密钥', { exact: true }).fill('fixture-official-secret');
+  await dialog.getByRole('radio', { name: '自定义', exact: true }).check();
+  await expect(dialog.getByLabel('OpenAI 组织 ID')).toHaveCount(0);
+  await expect(dialog.getByLabel('API Key', { exact: true })).toBeEmpty();
+  await dialog.getByLabel('上游名称').fill(name);
+  await dialog.getByLabel('Base URL').fill(baseUrl + '/');
+  await dialog.getByLabel('API Key', { exact: true }).fill(secret);
+  await dialog.getByLabel('路由组', { exact: true }).fill(group);
+  await expect(dialog.getByLabel('预算用尽时')).toHaveCount(0);
+  await dialog.getByLabel('月预算（USD）').fill('80');
+  await expect(dialog.getByText(/缺少模型费率/)).toBeVisible();
+  await dialog.getByRole('textbox', { name: '可用模型', exact: true }).fill('test-model');
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  const card = page.getByRole('listitem', { name, exact: true });
+  await expect(card.getByText('自定义', { exact: true })).toBeVisible();
+  await expect(card.getByRole('meter', { name: '剩余预算' })).toHaveAttribute(
+    'aria-valuenow',
+    '100',
+  );
+  await expect(card).toContainText('$80.00');
+  await expect(card).not.toContainText('Base URL');
+  await expect(card).not.toContainText('起算余额');
+  await card.getByRole('button', { name: name + ' 的详情' }).click();
+  await expect(card.getByText(baseUrl, { exact: true })).toBeVisible();
+  await expect(card).not.toContainText(secret);
+  await expect(card).toContainText('••••' + secret.slice(-4));
+  await card.getByRole('button', { name: '编辑 ' + name }).click();
+  await expect(dialog.getByLabel('Base URL')).toHaveValue(baseUrl);
+  await expect(dialog.getByLabel('替换 API Key（留空沿用）')).toBeEmpty();
+  await dialog.getByLabel('Base URL').fill('https://beta.example.test/v1');
+  await expect(dialog.getByLabel('API Key', { exact: true })).toHaveAttribute('required', '');
+  await expect(dialog.getByRole('button', { name: '测试已保存密钥的连接' })).toBeDisabled();
+  await dialog.getByRole('button', { name: '取消' }).click();
+
+  await page.getByLabel('设备名称').fill(device);
+  await page.getByLabel('设备路由组').selectOption(group);
+  await expect(page.getByRole('list', { name: '主备顺序', exact: true })).toContainText(
+    'relay.example.test',
+  );
+  await page.getByRole('radio', { name: '自动均衡' }).check();
+  const allow = page.getByRole('checkbox', { name: '允许使用同组自定义上游' });
+  await expect(allow).not.toBeChecked();
+  await expect(allow).toHaveAttribute('required', '');
+  await allow.check();
+  await page.getByRole('button', { name: '签发设备密钥' }).click();
+  await dialog.getByRole('button', { name: '完成' }).click();
+  await expect(page.getByText('路由组 ' + group + ' · 自动均衡 · 含自定义')).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: '配置 ' + device + ' 路由' }).click();
+  await expect(dialog.getByRole('checkbox', { name: '允许使用同组自定义上游' })).toBeChecked();
+  await dialog.getByRole('radio', { name: '固定上游' }).check();
+  await expect(dialog).toContainText('relay.example.test');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByText('路由组 ' + group + ' · 固定 ' + name)).toBeVisible();
+  await page.getByRole('link', { name: '查看转发看板' }).click();
+  await expect(
+    page.getByRole('article', { name: name + ' 的费用' }).getByText('自定义', { exact: true }),
+  ).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(
     true,
   );

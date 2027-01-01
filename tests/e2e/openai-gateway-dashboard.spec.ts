@@ -56,11 +56,17 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
     id: 'upstream-a',
     name: '测试上游',
     organization: 'org-report',
+    source: 'official' as const,
     project: 'project-report',
     routeGroup: 'test',
     unknownCalls: 0,
     rejectedCalls: 0,
     monthCostUsd: 0.125,
+    resetDay: 31,
+    cycleStartedAt: Date.UTC(2028, 0, 30, 16),
+    nextResetAt: Date.UTC(2028, 1, 28, 16),
+    organizationRemainingUsd: null,
+    organizationPaused: false,
     status: 'exhausted',
     ...measured,
     cacheHits: 3,
@@ -176,6 +182,8 @@ function fixture(days: GatewayDashboardDays): GatewayDashboard {
           name: group.name,
           routeGroup: 'test',
           fixedUpstreamId: 'upstream-b',
+          upstreamOrder: [],
+          allowCustomUpstreams: false,
           lastUpstreamId: upstream.id,
           lastDispatchAt: upstream.lastUsedAt,
           checkedAt: Date.now(),
@@ -228,14 +236,15 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
   await page.goto('/#/usage');
   await page.getByLabel('统计时间范围').selectOption('90');
   expect(requests).toBe(0);
-  await page.getByRole('radio', { name: 'OpenAI 转发看板' }).click();
-  await expect(page.getByRole('heading', { name: 'OpenAI 转发看板', exact: true })).toBeVisible();
+  await page.getByRole('radio', { name: 'Codex 转发看板' }).click();
+  await expect(page.getByRole('heading', { name: 'Codex 转发看板', exact: true })).toBeVisible();
   await expect(page.getByLabel('看板时间范围')).toHaveValue('30');
   await page.getByLabel('看板时间范围').selectOption('7');
   await expect(page.getByRole('heading', { name: '这段时间没有转发调用' })).toBeVisible();
   const accounts = page.getByRole('region', { name: '分 Key 费用' });
   await expect(accounts.getByRole('article')).toHaveCount(2);
   const first = accounts.getByRole('article', { name: '测试上游 的费用' });
+  await expect(first.getByText(/下次重置 2月29日 00:00 北京时间/)).toBeVisible();
   await expect(first.getByText('累计费用 · 4 次')).toBeVisible();
   await first.getByText(/查看最近 1 次/).click();
   await expect(first.getByRole('listitem').filter({ hasText: 'fixture-codex' })).toContainText(
@@ -289,7 +298,7 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
       .getByRole('row')
       .filter({ hasText: 'org-two' }),
   ).toContainText('$0.025');
-  await expect(pool.getByText(/本月预算已用完/)).toBeVisible();
+  await expect(pool.getByText(/本期预算已用完/)).toBeVisible();
   await pool.getByText('测试上游', { exact: true }).click();
   await expect(pool.getByText('3 / 4 次有报告')).toBeVisible();
   await expect(pool.getByRole('rowheader', { name: '上游额度耗尽' })).toBeVisible();
@@ -308,7 +317,7 @@ test('gateway dashboard opens from usage, changes period and handles empty and m
   await expect(keyHour.getByRole('rowheader', { name: '2026-11-29 15:00' })).toBeVisible();
   await page.getByRole('radio', { name: '全部用量' }).click();
   await expect(page.getByRole('combobox', { name: '统计时间范围' })).toHaveValue('90');
-  await page.getByRole('radio', { name: 'OpenAI 转发看板' }).click();
+  await page.getByRole('radio', { name: 'Codex 转发看板' }).click();
   await expect(page.getByRole('combobox', { name: '看板时间范围' })).toHaveValue('1');
   await expect(keyHour).toBeVisible();
 });

@@ -1,0 +1,106 @@
+.gateway-device-route {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+  container-type: inline-size;
+}
+.gateway-route-order {
+  display: grid;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.gateway-route-order li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--space-2) var(--space-3);
+  align-items: center;
+  padding-block: var(--space-2);
+}
+.gateway-route-order li + li {
+  border-top: 1px solid var(--line);
+}
+.gateway-route-rank {
+  display: grid;
+  place-items: center;
+  min-width: var(--space-6);
+  height: var(--space-6);
+  border-radius: var(--radius-hover);
+  font-size: var(--font-caption);
+  font-weight: 600;
+  background: var(--surface-alt);
+  font-variant-numeric: tabular-nums;
+}
+.gateway-route-order li:first-child .gateway-route-rank {
+  color: var(--surface);
+  background: var(--ink);
+}
+.gateway-route-label {
+  display: grid;
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
+  font-size: var(--font-ui);
+}
+.gateway-route-buttons,
+.gateway-route-add {
+  display: flex;
+  align-items: center;
+}
+.gateway-route-buttons [aria-disabled='true'] {
+  opacity: 0.32;
+  cursor: default;
+}
+.gateway-route-add {
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.gateway-route-add .button {
+  max-width: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.gateway-route-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+@container (max-width: 340px) {
+  .gateway-route-order li {
+    column-gap: var(--space-2);
+  }
+  .gateway-device-route .ds-segmented-control-label {
+    padding-inline: var(--space-1);
+  }
+}
+@container (max-width: 292px) {
+  .gateway-route-order li {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 0;
+  }
+  .gateway-route-buttons {
+    grid-column: 2;
+    justify-self: end;
+  }
+}
+
+.gateway-custom-access {
+  display: grid;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.gateway-device-route .gateway-pool-check {
+  display: flex;
+  flex-direction: row;
+  gap: var(--space-2);
+  align-items: center;
+  margin: 0;
+}
+.gateway-device-route .gateway-pool-check input {
+  width: auto;
+  flex: none;
+}

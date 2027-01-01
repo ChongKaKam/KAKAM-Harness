@@ -1,4 +1,5 @@
-import { monthStart, readKeyAccounts } from './key-accounts';
+import { readKeyAccounts } from './key-accounts';
+import { cycleKeysCte, cycleWindows } from './billing-cycle';
 import { readDeviceActivity, readRecentAttempts } from './device-activity';
 import { balanceStaleMs } from './pool-types';
 import type { Database } from '../../kernel/database';
@@ -80,24 +81,26 @@ export function readPoolReport(
       GROUP BY upstream_id,reason ORDER BY calls DESC,reason`,
     ...range,
   );
-  const month = monthStart(now);
+
   // Sum integer microdollars before conversion. Outstanding holds remain
   // distinct from spend, even for incomplete requests with a partial price.
   const billing = db.get<GatewayPoolReport['billing']>(
-    `SELECT SUM(cost_micros) FILTER (WHERE started_at>=? AND started_at<? AND status!='pending')/1000000.0 AS costUsd,
-       COUNT(*) FILTER (WHERE started_at>=? AND started_at<? AND cost_state IN ('partial','unknown')) AS unreviewedCalls,
-       COALESCE(SUM(reserved_micros) FILTER (WHERE started_at>=? AND status='pending'),0)/1000000.0 AS reservedUsd,
-       COALESCE(SUM(reserved_micros) FILTER (WHERE started_at>=? AND status!='pending'),0)/1000000.0 AS uncertainUsd,
-       COUNT(*) FILTER (WHERE status='pending') AS pendingCalls
-     FROM openai_gateway_attempts WHERE user_id=? AND (started_at>=? OR status='pending')`,
-    since,
-    until,
-    since,
-    until,
-    month,
-    month,
+    `WITH ${cycleKeysCte}
+     SELECT SUM(a.cost_micros) FILTER (WHERE a.started_at>=? AND a.started_at<? AND a.status!='pending')/1000000.0 AS costUsd,
+       COUNT(*) FILTER (WHERE a.started_at>=? AND a.started_at<? AND a.cost_state IN ('partial','unknown')) AS unreviewedCalls,
+       COALESCE(SUM(a.reserved_micros) FILTER (WHERE a.started_at>=k.cycle_start AND a.status='pending'),0)/1000000.0 AS reservedUsd,
+       COALESCE(SUM(a.reserved_micros) FILTER (WHERE a.started_at>=k.cycle_start AND a.status!='pending'),0)/1000000.0 AS uncertainUsd,
+       COUNT(*) FILTER (WHERE a.status='pending') AS pendingCalls
+     FROM openai_gateway_attempts a JOIN cycle_keys k ON k.id=a.upstream_id AND k.user_id=a.user_id
+     WHERE a.user_id=? AND (a.started_at>=MIN(?,k.cycle_start) OR a.status='pending')`,
+    cycleWindows(now),
     userId,
-    Math.min(since, month),
+    since,
+    until,
+    since,
+    until,
+    userId,
+    since,
   )!;
   const keys = readKeyAccounts(db, userId, now).map((k) => ({
     calls: 0,

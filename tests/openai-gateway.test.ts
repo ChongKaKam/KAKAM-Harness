@@ -826,3 +826,218 @@ test('upstream error does not reflect credentials and missing usage remains NULL
   assert.deepEqual(latestUsage(), { input_tokens: null, output_tokens: null, total_tokens: null });
   assert.equal(latestMetrics().cached, null);
 });
+
+async function quotaClient(keyCount: number) {
+  const routeGroup = randomUUID();
+  const admin = { cookie: owner.cookie };
+  for (let i = 0; i < keyCount; i++) {
+    const name = routeGroup + '-' + i;
+    const added = await request(adminPath + '/upstreams', admin, {
+      name,
+      apiKey: 'fixture-' + name,
+      routeGroup,
+    });
+    assert.equal(added.status, 201);
+  }
+  const issued = await request(adminPath + '/keys', admin, { name: routeGroup, routeGroup });
+  assert.equal(issued.status, 201);
+  return bearer((await issued.json()).key);
+}
+
+function eventStream(id: string, ...events: object[]) {
+  return new Response(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {
+    headers: { 'content-type': 'text/event-stream', 'x-request-id': id },
+  });
+}
+
+const quotaError = { code: 'credit_balance_exhausted', message: 'private refusal detail' };
+const streamRequest = { model: sdkModel, input: 'hello', stream: true };
+
+test('empty SSE preludes and explicit quota refusals can hand off twice without leaking failed response ids', async () => {
+  const headers = await quotaClient(3);
+  const start = upstreamCalls.length;
+  const opening = { id: 'old-id', status: 'in_progress', usage: null, output: [] };
+  const success = { id: 'only-public-id', status: 'completed', usage: { total_tokens: 9 } };
+  respond = () => {
+    switch (upstreamCalls.length - start) {
+      case 1:
+        return eventStream(
+          'first-attempt',
+          { type: 'response.created', response: opening, sequence_number: 0 },
+          { type: 'response.in_progress', response: opening, sequence_number: 1 },
+          {
+            type: 'response.failed',
+            response: { ...opening, status: 'failed', error: quotaError },
+          },
+        );
+      case 2:
+        return Response.json(
+          { error: { code: 'insufficient_quota' } },
+          {
+            status: 429,
+            headers: { 'retry-after': '8', 'x-request-id': 'second-attempt' },
+          },
+        );
+      default:
+        return eventStream(
+          'final-attempt',
+          {
+            type: 'response.created',
+            response: { ...opening, id: success.id },
+            sequence_number: 0,
+          },
+          { type: 'response.completed', response: success, sequence_number: 1 },
+        );
+    }
+  };
+  const answer = await request(sdkPath + '/responses', headers, streamRequest);
+  const text = await answer.text();
+  assert.match(text, /only-public-id/);
+  assert.doesNotMatch(text, /old-id|private refusal|response.failed|credit_balance_exhausted/);
+  assert.equal(text.match(/response.created/g)?.length, 1);
+  assert.equal(answer.headers.get('x-request-id'), 'final-attempt');
+  assert.equal(answer.headers.get('retry-after'), null);
+  const sent = upstreamCalls.slice(start);
+  assert.equal(sent.length, 3);
+  assert.equal(new Set(sent.map((req) => req.headers.get('authorization'))).size, 3);
+  for (const req of sent) assert.deepEqual(await req.json(), { ...streamRequest, store: false });
+  const rows = app.kernel.ctx.db.all<{
+    attempt_no: number;
+    http_status: number;
+    cost_state: string;
+    reserved_micros: number;
+    cost_micros: number | null;
+  }>(
+    'SELECT * FROM openai_gateway_attempts WHERE request_id=? ORDER BY attempt_no',
+    answer.headers.get('x-drift-request-id'),
+  );
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    rows
+      .slice(0, 2)
+      .map((row) => [
+        row.attempt_no,
+        row.http_status,
+        row.cost_state,
+        row.reserved_micros,
+        row.cost_micros,
+      ]),
+    [
+      [1, 200, 'rejected', 0, 0],
+      [2, 429, 'rejected', 0, 0],
+    ],
+  );
+  assert.equal(rows[2].attempt_no, 3);
+  assert.equal(latestUsage().total_tokens, 9);
+});
+
+test('HTTP 200 JSON refusal and Chat Completions SSE refusal both skip the exhausted key', async () => {
+  for (const stream of [false, true]) {
+    const headers = await quotaClient(2);
+    const start = upstreamCalls.length;
+    respond = () => {
+      if (upstreamCalls.length === start + 1)
+        return stream
+          ? eventStream('unavailable', { error: quotaError })
+          : Response.json({ error: quotaError }, { headers: { 'x-request-id': 'unavailable' } });
+      return Response.json({ choices: [{ message: { content: 'done' } }] });
+    };
+    const body = { model: sdkModel, messages: [{ role: 'user', content: 'hello' }], stream };
+    const answer = await request(sdkPath + '/chat/completions', headers, body);
+    assert.equal(answer.status, 200);
+    assert.equal(answer.headers.get('x-request-id'), null);
+    assert.equal((await answer.json()).choices[0].message.content, 'done');
+    assert.equal(upstreamCalls.length - start, 2);
+    const again = await request(sdkPath + '/chat/completions', headers, body);
+    assert.equal(again.status, 200);
+    assert.equal(upstreamCalls.length - start, 3);
+    assert.equal(
+      upstreamCalls.at(-1)!.headers.get('authorization'),
+      upstreamCalls.at(-2)!.headers.get('authorization'),
+    );
+  }
+});
+
+test('the final upstream quota error remains visible when there is no authorized fallback', async () => {
+  for (const stream of [false, true]) {
+    const headers = await quotaClient(1);
+    respond = () =>
+      stream
+        ? eventStream('last-upstream', { type: 'error', ...quotaError })
+        : Response.json({ error: quotaError });
+    const answer = await request(sdkPath + '/responses', headers, { ...streamRequest, stream });
+    assert.equal(answer.status, stream ? 200 : 429);
+    const text = await answer.text();
+    assert.match(text, /credit_balance_exhausted/);
+    assert.doesNotMatch(text, /private refusal/);
+    if (stream) assert.match(text, /event: error/);
+  }
+});
+
+test('output, tool execution, reported usage and uncertain stream events prevent replay', async () => {
+  const failed = {
+    type: 'response.failed',
+    response: { status: 'failed', error: quotaError, output: [] },
+  };
+  for (const payload of [
+    { type: 'response.output_item.added', item: { type: 'function_call', name: 'exec_command' } },
+    { type: 'response.in_progress', response: { usage: { total_tokens: 1 }, output: [] } },
+    { type: 'response.created', response: { output: [{ type: 'web_search_call' }] } },
+    { type: 'unknown_event' },
+  ]) {
+    const headers = await quotaClient(2);
+    const start = upstreamCalls.length;
+    respond = () => eventStream('started', payload, failed);
+    const answer = await request(sdkPath + '/responses', headers, streamRequest);
+    const text = await answer.text();
+    assert.match(text, /credit_balance_exhausted/);
+    assert.equal(upstreamCalls.length - start, 1);
+  }
+});
+
+test(
+  'cancelling during the SSE prelude stops the active request without a second attempt',
+  { timeout: 8000 },
+  async () => {
+    const headers = await quotaClient(2);
+    const start = upstreamCalls.length;
+    const afterId = lastUsageRowId();
+    const client = new AbortController();
+    let notify!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      notify = resolve;
+    });
+    respond = (req) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"type":"response.created","response":{"output":[]}}\n\n',
+              ),
+            );
+            req.signal.addEventListener(
+              'abort',
+              () => {
+                controller.error(req.signal.reason);
+              },
+              { once: true },
+            );
+            notify();
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      );
+    const response = localFetch(origin + '/api' + sdkPath + '/responses', {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify(streamRequest),
+      signal: AbortSignal.any([client.signal, AbortSignal.timeout(5000)]),
+    });
+    await opening;
+    client.abort();
+    await assert.rejects(response, { name: 'AbortError' });
+    assert.equal((await waitForNextUsage(afterId)).status, 'cancelled');
+    assert.equal(upstreamCalls.length - start, 1);
+  },
+);

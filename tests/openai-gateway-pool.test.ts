@@ -343,7 +343,7 @@ test('only live work reserves a warning budget, missing usage is separate and pa
   );
 });
 
-test('an explicit initial SSE quota rejection releases the hold without replaying the request', async () => {
+test('an explicit initial SSE quota rejection releases every hold and tries each eligible key once', async () => {
   const { generate, deviceId } = await fixture({}, {});
   respond = () =>
     new Response('data: {"type":"error","code":"credit_balance_exhausted"}\n\n', {
@@ -358,7 +358,7 @@ test('an explicit initial SSE quota rejection releases the hold without replayin
       row.cost_micros,
       row.reserved_micros,
     ]),
-    [['error', 'rejected', 0, 0]],
+    Array(2).fill(['error', 'rejected', 0, 0]),
   );
 });
 
@@ -562,15 +562,50 @@ test('a project limit skips siblings in that project and preserves capacity in i
   );
 });
 
-test('unscoped credentials may fail over once, even if all keys return explicit quota errors', async () => {
+test('a delayed project error cannot narrow a concurrent organization-wide rejection', async () => {
+  const organization = 'org-concurrent-quota';
+  const { generate } = await fixture(
+    { organization, project: 'p1', resetDay: 15 },
+    { organization, project: 'p2', resetDay: 20 },
+  );
+  let hold!: (response: Response) => void;
+  let started!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  respond = () =>
+    new Promise<Response>((resolve) => {
+      hold = resolve;
+      started();
+    });
+  const first = generate();
+  await pending;
+  respond = () => reject('insufficient_quota');
+  try {
+    assert.equal((await generate()).status, 429);
+  } finally {
+    hold(reject('project_spend_limit_exceeded'));
+  }
+  assert.equal((await first).status, 429);
+  const blocks = app.kernel.ctx.db.all<{ state_reason: string }>(
+    "SELECT state_reason FROM openai_gateway_upstreams WHERE organization=? AND state='exhausted'",
+    organization,
+  );
+  assert.deepEqual(
+    blocks.map((b) => b.state_reason),
+    ['insufficient_quota', 'insufficient_quota'],
+  );
+});
+
+test('unscoped credentials try every eligible alternative once on explicit quota errors', async () => {
   const { generate, deviceId } = await fixture({}, {}, {});
   const start = calls.length;
   respond = () => reject('insufficient_quota');
   const response = await generate();
   assert.equal(response.status, 429);
   assert.equal((await response.json()).error.code, 'insufficient_quota');
-  assert.equal(calls.length - start, 2);
-  assert.equal(new Set(attempts(deviceId).map((r) => r.upstream_id)).size, 2);
+  assert.equal(calls.length - start, 3);
+  assert.equal(new Set(attempts(deviceId).map((r) => r.upstream_id)).size, 3);
 });
 
 test('rate limits cool the shared organization and a started stream never replays on another key', async () => {
@@ -1341,4 +1376,471 @@ test('a reassigned key keeps its own budget and cannot move an existing organiza
     pool.organizations.find((o: { organization: string }) => o.organization === name).costUsd;
   assert.equal(spend(org), 0.9);
   assert.equal(spend('org-after-change'), row.cost_micros! / 1e6);
+});
+
+test('ordered routes exhaust A and B once, continue on C and respect the device allowlist', async () => {
+  const { keys, deviceId, routeGroup, auth, generate } = await fixture({ weight: 100 }, {}, {}, {});
+  const order = [keys[2], keys[1], keys[3]].map((k) => k.id);
+  const route = { routeGroup, fixedUpstreamId: null, upstreamOrder: order };
+  assert.equal(
+    (await request(admin + '/keys/' + deviceId + '/route', { cookie }, route, 'PATCH')).status,
+    200,
+  );
+  const before = calls.length;
+  respond = () => Response.json({ object: 'list', data: [{ id: model }] });
+  assert.equal((await request('/openai/v1/models', auth)).status, 200);
+  assert.deepEqual(
+    calls.slice(before).map((c) => c.headers.get('authorization')),
+    [2, 1, 3].map((i) => 'Bearer ' + keys[i].apiKey),
+  );
+  respond = (req) =>
+    req.headers.get('authorization') === 'Bearer ' + keys[3].apiKey
+      ? completed()
+      : reject('credit_balance_exhausted');
+  const thread = { 'thread-id': randomUUID() };
+  assert.equal((await generate(thread)).status, 200);
+  assert.equal((await generate(thread)).status, 200);
+  assert.equal((await generate()).status, 200);
+  const rows = attempts(deviceId);
+  assert.deepEqual(
+    rows.map((r) => r.upstream_id),
+    [...order, order[2], order[2]],
+  );
+  assert.deepEqual(
+    rows.map((r) => r.attempt_no),
+    [1, 2, 3, 1, 1],
+  );
+  const dashboard = await report();
+  assert.deepEqual(dashboard.deviceActivity.find((d) => d.id === deviceId)?.upstreamOrder, order);
+  assert.equal(dashboard.keys.find((k) => k.id === order[1])?.failovers, 1);
+  const check = await request('/openai/v1/drift/status', auth);
+  assert.equal((await check.json()).routeMode, 'ordered');
+});
+
+test('a device issued with an explicit order skips spent budgets until the next cycle', async () => {
+  const { keys, routeGroup } = await fixture(
+    { resetDay: 13, budgetMode: 'metered', monthlyBudgetUsd: 0.00028 },
+    {},
+    { weight: 999 },
+  );
+  const upstreamOrder = [keys[0].id, keys[1].id];
+  const issued = await request(
+    admin + '/keys',
+    { cookie },
+    { name: 'in-order', routeGroup, upstreamOrder },
+  );
+  assert.equal(issued.status, 201);
+  const auth = { authorization: 'Bearer ' + (await issued.json()).key, 'thread-id': randomUUID() };
+  const run = () => request('/openai/v1/responses', auth, body);
+  const start = calls.length;
+  respond = completed;
+  assert.equal((await run()).status, 200);
+  assert.equal((await run()).status, 200);
+  const summary = (await report()).keys.find((k) => k.id === keys[0].id)!;
+  assert.equal(summary.remainingBudgetUsd, 0);
+  assert.equal(summary.resetDay, 13);
+  app.kernel.ctx.db.run(
+    'UPDATE openai_gateway_attempts SET started_at=? WHERE upstream_id=?',
+    summary.cycleStartedAt - 1,
+    keys[0].id,
+  );
+  assert.equal((await run()).status, 200);
+  assert.deepEqual(
+    calls.slice(start).map((c) => c.headers.get('authorization')),
+    [0, 1, 0].map((i) => 'Bearer ' + keys[i].apiKey),
+  );
+  const current = (await report()).keys.find((k) => k.id === keys[0].id)!;
+  assert.equal(current.monthCalls, 1);
+  assert.equal(current.lifetimeCalls, 2);
+});
+
+test('a previous-cycle quota rejection recovers once and a fresh refusal blocks even a sticky thread', async () => {
+  const { keys, routeGroup, generate, deviceId } = await fixture({ resetDay: 15 }, {});
+  const upstreamOrder = keys.map((k) => k.id);
+  assert.equal(
+    (
+      await request(
+        admin + '/keys/' + deviceId + '/route',
+        { cookie },
+        { routeGroup, fixedUpstreamId: null, upstreamOrder },
+        'PATCH',
+      )
+    ).status,
+    200,
+  );
+  const thread = { 'thread-id': randomUUID() };
+  respond = completed;
+  await generate(thread);
+  respond = (req) =>
+    req.headers.get('authorization') === 'Bearer ' + keys[0].apiKey
+      ? reject('insufficient_quota')
+      : completed();
+  await generate(thread);
+  await generate(thread);
+  const first = (await report()).keys.find((k) => k.id === keys[0].id)!;
+  assert.equal(first.status, 'exhausted');
+  app.kernel.ctx.db.run(
+    'UPDATE openai_gateway_upstreams SET exhausted_at=? WHERE id=?',
+    first.cycleStartedAt - 1,
+    keys[0].id,
+  );
+  assert.equal((await report()).keys.find((k) => k.id === keys[0].id)?.status, 'ready');
+  await generate(thread);
+  await generate(thread);
+  assert.deepEqual(
+    attempts(deviceId).map((a) => a.upstream_id),
+    [0, 0, 1, 1, 0, 1, 1].map((i) => keys[i].id),
+  );
+});
+
+test('a revoked primary order cannot be used to retry through a removed backup', async () => {
+  const { keys, routeGroup, deviceId, generate } = await fixture({}, {});
+  const configure = (upstreamOrder: string[]) =>
+    request(
+      admin + '/keys/' + deviceId + '/route',
+      { cookie },
+      { routeGroup, fixedUpstreamId: null, upstreamOrder },
+      'PATCH',
+    );
+  assert.equal((await configure(keys.map((k) => k.id))).status, 200);
+  respond = async () => {
+    assert.equal((await configure([keys[0].id])).status, 200);
+    return reject('insufficient_quota');
+  };
+  assert.equal((await generate()).status, 401);
+  assert.deepEqual(
+    attempts(deviceId).map((a) => a.upstream_id),
+    [keys[0].id],
+  );
+});
+
+test('model discovery marks explicit quota refusals without billing and skips exhausted siblings', async () => {
+  const organization = 'org-catalog';
+  const { keys, routeGroup, deviceId, auth, generate } = await fixture(
+    { organization },
+    { organization },
+    {},
+  );
+  const route = { routeGroup, fixedUpstreamId: null, upstreamOrder: keys.map((k) => k.id) };
+  assert.equal(
+    (await request(admin + '/keys/' + deviceId + '/route', { cookie }, route, 'PATCH')).status,
+    200,
+  );
+  const start = calls.length;
+  respond = (req) =>
+    req.headers.get('authorization') === 'Bearer ' + keys[0].apiKey
+      ? reject('insufficient_quota')
+      : Response.json({ data: [{ id: model }] });
+  for (let i = 0; i < 2; i++)
+    assert.deepEqual((await (await request('/openai/v1/models', auth)).json()).data, [
+      { id: model },
+    ]);
+  assert.deepEqual(attempts(deviceId), []);
+  respond = completed;
+  assert.equal((await generate()).status, 200);
+  assert.deepEqual(
+    calls.slice(start).map((c) => c.headers.get('authorization')),
+    [0, 2, 2, 2].map((i) => 'Bearer ' + keys[i].apiKey),
+  );
+});
+
+test('model discovery distinguishes transient rate limits from the final quota refusal', async () => {
+  const { auth, deviceId } = await fixture({});
+  const start = calls.length;
+  respond = () => reject('rate_limit_exceeded');
+  assert.equal((await request('/openai/v1/models', auth)).status, 429);
+  respond = () => reject('billing_hard_limit_reached', 402);
+  const rejected = await request('/openai/v1/models', auth);
+  assert.equal(rejected.status, 402);
+  assert.equal((await rejected.json()).error.code, 'billing_hard_limit_reached');
+  assert.equal((await request('/openai/v1/models', auth)).status, 503);
+  assert.equal(calls.length - start, 2);
+  assert.deepEqual(attempts(deviceId), []);
+});
+
+test('model discovery rechecks the device before a subsequent lookup and final delivery', async () => {
+  const { keys, auth, routeGroup, deviceId } = await fixture({}, {});
+  const path = admin + '/keys/' + deviceId;
+  const configure = (upstreamOrder: string[]) =>
+    request(
+      path + '/route',
+      { cookie },
+      { routeGroup, fixedUpstreamId: null, upstreamOrder },
+      'PATCH',
+    );
+  assert.equal((await configure(keys.map((k) => k.id))).status, 200);
+  const start = calls.length;
+  respond = async () => {
+    assert.equal((await configure([keys[0].id])).status, 200);
+    return Response.json({ data: [{ id: model }] });
+  };
+  assert.equal((await request('/openai/v1/models', auth)).status, 401);
+  assert.equal(calls.length - start, 1);
+  respond = async () => {
+    assert.equal((await request(path, { cookie }, {}, 'DELETE')).status, 200);
+    return Response.json({ data: [{ id: model }] });
+  };
+  assert.equal((await request('/openai/v1/models', auth)).status, 401);
+  assert.equal(calls.length - start, 2);
+});
+
+test('model discovery filters an in-flight listing against the latest model permissions', async () => {
+  const { keys, auth } = await fixture({});
+  respond = async () => {
+    const path = admin + '/upstreams/' + keys[0].id;
+    assert.equal((await request(path, { cookie }, { models: [model] }, 'PATCH')).status, 200);
+    return Response.json({ data: [{ id: model }, { id: 'removed' }] });
+  };
+  assert.deepEqual((await (await request('/openai/v1/models', auth)).json()).data, [{ id: model }]);
+});
+
+test('official-only devices stay isolated until explicitly allowed to discover and use a custom upstream', async () => {
+  const baseUrl = 'https://relay.example.test/team/v1';
+  const {
+    keys: [official, custom],
+    auth,
+    deviceId,
+    routeGroup,
+    generate,
+  } = await fixture(
+    { organization: 'org-custom-transport', project: 'project-a' },
+    { baseUrl: baseUrl + '///', models: [model] },
+  );
+  const route = (changes: object) =>
+    request(
+      admin + '/keys/' + deviceId + '/route',
+      { cookie },
+      { routeGroup, fixedUpstreamId: null, ...changes },
+      'PATCH',
+    );
+  const pool = await (await request(admin + '/pool', { cookie })).json();
+  const target = pool.upstreams.find((row: { id: string }) => row.id === custom.id);
+  assert.equal(target.baseUrl, baseUrl);
+  assert.equal(target.source, 'custom');
+  assert.equal(target.isDefault, false);
+  assert.equal(
+    pool.upstreams.find((row: { id: string }) => row.id === official.id).source,
+    'official',
+  );
+  assert.equal(
+    pool.devices.find((row: { id: string }) => row.id === deviceId).allowCustomUpstreams,
+    false,
+  );
+  assert.ok(!JSON.stringify(pool).includes(custom.apiKey));
+  const start = calls.length;
+  respond = () => Response.json({ data: [{ id: model }, { id: 'other' }] });
+  const probe = await request(admin + '/upstreams/' + custom.id + '/test', { cookie }, {});
+  assert.deepEqual((await probe.json()).models, [model, 'other']);
+  assert.equal(calls[start].url, baseUrl + '/models');
+  assert.equal(calls[start].headers.get('authorization'), 'Bearer ' + custom.apiKey);
+  assert.equal(calls[start].redirect, 'error');
+  assert.equal((await request('/openai/v1/models', auth)).status, 200);
+  assert.deepEqual(
+    calls.slice(start + 1).map((row) => row.url),
+    ['https://api.openai.com/v1/models'],
+  );
+  assert.equal(calls.at(-1)?.headers.get('openai-organization'), 'org-custom-transport');
+  assert.equal(calls.at(-1)?.headers.get('openai-project'), 'project-a');
+  respond = () => reject('insufficient_quota');
+  assert.equal((await generate()).status, 429);
+  assert.equal(calls.length, start + 3);
+  assert.equal((await generate()).status, 503);
+  assert.equal(calls.length, start + 3);
+  assert.equal((await route({ allowCustomUpstreams: true })).status, 200);
+  respond = () => Response.json({ data: [{ id: model }, { id: 'excluded' }] });
+  assert.deepEqual((await (await request('/openai/v1/models', auth)).json()).data, [{ id: model }]);
+  respond = completed;
+  assert.equal(
+    (
+      await generate({
+        'openai-organization': 'org-injected',
+        'openai-project': 'fake',
+        cookie: 'session=invalid',
+        'x-openai-internal-codex-responses-lite': 'true',
+        'x-api-key': 'unused',
+        'x-base-url': 'https://other.example.test',
+      })
+    ).status,
+    200,
+  );
+  const outbound = calls.at(-1)!;
+  assert.equal(outbound.url, baseUrl + '/responses');
+  assert.equal(outbound.headers.get('authorization'), 'Bearer ' + custom.apiKey);
+  for (const header of [
+    'openai-organization',
+    'openai-project',
+    'cookie',
+    'x-openai-internal-codex-responses-lite',
+    'x-api-key',
+    'x-base-url',
+  ])
+    assert.equal(outbound.headers.get(header), null);
+  assert.equal((await outbound.json()).store, false);
+  respond = () =>
+    Response.json({
+      model,
+      choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+    });
+  const chat = await request('/openai/v1/chat/completions', auth, {
+    model,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(chat.status, 200);
+  assert.equal(calls.at(-1)?.url, baseUrl + '/chat/completions');
+  assert.equal(calls.at(-1)?.headers.get('authorization'), 'Bearer ' + custom.apiKey);
+  assert.equal(
+    (await route({ allowCustomUpstreams: true, fixedUpstreamId: custom.id })).status,
+    400,
+  );
+  assert.equal((await route({ allowCustomUpstreams: false })).status, 200);
+  const after = calls.length;
+  assert.equal((await generate()).status, 503);
+  assert.equal(calls.length, after);
+  const byId = (await report()).keys.find((key) => key.id === custom.id);
+  assert.equal(byId?.source, 'custom');
+  assert.equal(byId?.calls, 2);
+});
+
+test('an explicit main and backup order can cross providers on a quota refusal without sharing credentials', async () => {
+  const baseUrl = 'https://backup.example.test/api';
+  const {
+    keys: [official, custom],
+    deviceId,
+    routeGroup,
+    generate,
+  } = await fixture({}, { baseUrl });
+  const order = [official.id, custom.id];
+  assert.equal(
+    (
+      await request(
+        admin + '/keys/' + deviceId + '/route',
+        { cookie },
+        { routeGroup, fixedUpstreamId: null, upstreamOrder: order },
+        'PATCH',
+      )
+    ).status,
+    200,
+  );
+  const start = calls.length;
+  respond = (req) =>
+    req.url === baseUrl + '/responses' ? completed() : reject('insufficient_quota');
+  assert.equal((await generate()).status, 200);
+  assert.equal((await generate()).status, 200);
+  assert.deepEqual(
+    calls.slice(start).map((req) => [req.url, req.headers.get('authorization')]),
+    [
+      ['https://api.openai.com/v1/responses', 'Bearer ' + official.apiKey],
+      [baseUrl + '/responses', 'Bearer ' + custom.apiKey],
+      [baseUrl + '/responses', 'Bearer ' + custom.apiKey],
+    ],
+  );
+  assert.deepEqual(
+    attempts(deviceId).map((a) => a.upstream_id),
+    [...order, custom.id],
+  );
+});
+
+test('an upstream cannot be relabeled or retargeted using an existing secret, catalog or encrypted history', async () => {
+  const baseUrl = 'https://alpha.example.test/v1';
+  const replacement = 'https://beta.example.test/api/v3';
+  const {
+    keys: [official, custom],
+    deviceId,
+    routeGroup,
+    auth,
+    generate,
+  } = await fixture({}, { baseUrl });
+  const change = (values: object, id = custom.id) =>
+    request(admin + '/upstreams/' + id, { cookie }, values, 'PATCH');
+  const start = calls.length;
+  for (const values of [
+    { organization: 'org-x' },
+    { project: 'proj-a' },
+    { baseUrl: replacement },
+    { baseUrl: replacement, apiKey: custom.apiKey },
+    { baseUrl: 'http://localhost:9000', apiKey: 'fixture-key' },
+    { source: 'official' },
+  ])
+    assert.equal((await change(values)).status, 400);
+  assert.equal((await change({ baseUrl: replacement, apiKey: official.apiKey })).status, 409);
+  assert.equal(
+    (await change({ baseUrl: 'https://api.openai.com/v1', apiKey: 'fixture-new' })).status,
+    409,
+  );
+  assert.equal(
+    (await change({ baseUrl: replacement, apiKey: 'fixture-new' }, official.id)).status,
+    409,
+  );
+  assert.equal(calls.length, start);
+  assert.equal(
+    (
+      await request(
+        admin + '/keys/' + deviceId + '/route',
+        { cookie },
+        { routeGroup, fixedUpstreamId: custom.id },
+        'PATCH',
+      )
+    ).status,
+    200,
+  );
+  respond = () => Response.json({ data: [{ id: model }] });
+  assert.equal((await request('/openai/v1/models', auth)).status, 200);
+  assert.equal(calls.at(-1)?.url, baseUrl + '/models');
+  const item = { type: 'reasoning', summary: [], encrypted_content: randomUUID() };
+  respond = () => Response.json({ status: 'completed', model, usage, output: [item] });
+  assert.equal((await generate()).status, 200);
+  const newKey = 'fixture-' + randomUUID();
+  assert.equal((await change({ baseUrl: replacement, apiKey: newKey })).status, 200);
+  const beforeReplay = calls.length;
+  const replay = await generate({}, { ...body, input: [item] });
+  assert.equal(replay.status, 400);
+  assert.equal((await replay.json()).error.code, 'encrypted_history_scope_conflict');
+  assert.equal(calls.length, beforeReplay);
+  respond = completed;
+  assert.equal((await generate({}, { ...body, model: 'new-catalog-model' })).status, 200);
+  assert.equal(calls.at(-1)?.url, replacement + '/responses');
+  assert.equal(calls.at(-1)?.headers.get('authorization'), 'Bearer ' + newKey);
+});
+
+test('only a missing custom listing endpoint permits discovery via an explicit model list', async () => {
+  const {
+    keys: [official, custom],
+    routeGroup,
+    deviceId,
+    auth,
+    generate,
+  } = await fixture(
+    { models: [model] },
+    { baseUrl: 'https://models.example.test/api', models: [model] },
+  );
+  const pin = async (fixedUpstreamId: string) => {
+    const response = await request(
+      admin + '/keys/' + deviceId + '/route',
+      { cookie },
+      { routeGroup, fixedUpstreamId },
+      'PATCH',
+    );
+    assert.equal(response.status, 200);
+  };
+  await pin(official.id);
+  respond = () => new Response(null, { status: 404 });
+  assert.equal((await request('/openai/v1/models', auth)).status, 404);
+  await pin(custom.id);
+  for (const status of [404, 405, 501]) {
+    respond = () => new Response(null, { status });
+    const listing = await request('/openai/v1/models', auth);
+    assert.equal(listing.status, 200);
+    assert.deepEqual((await listing.json()).data, [{ object: 'model', id: model }]);
+  }
+  const probe = await request(admin + '/upstreams/' + custom.id + '/test', { cookie }, {});
+  assert.equal(probe.status, 502);
+  assert.match(await probe.text(), /手动填写可用模型/);
+  respond = completed;
+  assert.equal((await generate()).status, 200);
+  const start = calls.length;
+  assert.equal((await generate({}, { ...body, model: 'other' })).status, 404);
+  assert.equal(calls.length, start);
+  respond = () => reject('invalid_api_key', 401);
+  assert.equal((await request('/openai/v1/models', auth)).status, 401);
 });

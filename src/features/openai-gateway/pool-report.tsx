@@ -1,11 +1,17 @@
 import { useState, type ReactNode } from 'react';
+import { SourceTag } from './cycle-meter';
 import type { GatewayDashboard } from './dashboard-types';
-import { count, duration, percent, statusLabel, usd } from './pool-format';
+import { accountStatus, count, duration, percent, statusLabel, usd } from './pool-format';
 
 type Report = NonNullable<GatewayDashboard['pool']>;
 
 const reasons: Record<string, string> = {
   insufficient_quota: '上游额度耗尽',
+  credit_balance_exhausted: '上游余额耗尽',
+  billing_hard_limit_reached: '上游达到支出限额',
+  organization_spend_limit_exceeded: '组织达到支出限额',
+  organization_usage_limit_exceeded: '组织达到用量限额',
+  project_spend_limit_exceeded: '项目达到支出限额',
   invalid_api_key: '上游密钥无效',
   rate_limit_exceeded: '上游限流',
 };
@@ -75,15 +81,19 @@ function KeyReport({ pool, row }: { pool: Report; row: Report['keys'][number] })
   return (
     <details className="gateway-key-report" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
-        <span>
-          <strong>{row.name}</strong> <small>{statusLabel(row.status)}</small>
+        <span className="gateway-source-name">
+          <strong>{row.name}</strong> <SourceTag source={row.source} />{' '}
+          <small>{statusLabel(accountStatus(row))}</small>
         </span>
         <span className="gateway-key-summary">
           {count(row.calls)} 次尝试 · 成功 {percent(row.successRate)} · 缓存命中{' '}
           {percent(row.cacheRequestRate)} · {usd(row.costUsd)}
           {row.partialCalls + row.unknownCalls > 0 &&
             ` · ${count(row.partialCalls + row.unknownCalls)} 次费用不完整`}
-          {row.remainingBudgetUsd !== null && row.remainingBudgetUsd <= 0 && ' · 本月预算已用完'}
+          {row.remainingBudgetUsd !== null &&
+            row.remainingBudgetUsd <= 0 &&
+            accountStatus(row) !== 'budget' &&
+            ' · 本期预算已用完'}
         </span>
       </summary>
       {open && (
@@ -115,10 +125,10 @@ function KeyReport({ pool, row }: { pool: Report; row: Report['keys'][number] })
                 '费用未知 / 未执行拒绝',
                 `${count(row.unknownCalls)} / ${count(row.rejectedCalls)} 次`,
               ],
-              ['本月已记费用', usd(row.monthCostUsd)],
-              ['本月预算', row.budgetUsd === null ? '未设置' : usd(row.budgetUsd)],
+              ['本期已记费用', usd(row.monthCostUsd)],
+              ['本期预算', row.budgetUsd === null ? '未设置' : usd(row.budgetUsd)],
               ['当前可用预算', usd(row.remainingBudgetUsd)],
-              ['本月在途预留', usd(row.reservedUsd)],
+              ['本期在途预留', usd(row.reservedUsd)],
               ['限流次数', count(row.rateLimited)],
               ['故障切换次数', count(row.failovers)],
               [

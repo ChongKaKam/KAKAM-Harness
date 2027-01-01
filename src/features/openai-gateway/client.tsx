@@ -5,8 +5,9 @@ import { copyText } from '../../client/clipboard';
 import { ErrorNote, Modal, PageHeader, Spinner, useLoad } from '../../client/components';
 import { useWorkspace } from '../../client/context';
 import { createCodexInstaller } from './codex-installer';
-import { DeviceRouteDialog, PoolSettings } from './pool-settings';
-import { statusLabel } from './pool-format';
+import { LedgerSettings, PoolSettings } from './pool-settings';
+import { DeviceRouteDialog, DeviceRouteFields, readDeviceRoute } from './device-route';
+import { accountStatus, statusLabel } from './pool-format';
 import type { GatewayPool, PoolDevice } from './pool-types';
 import './gateway.css';
 
@@ -184,6 +185,12 @@ function GatewaySettingsContent() {
         .map((row) => row.routeGroup),
     ),
   ];
+  const [groupChoice, setGroupChoice] = useState('');
+  const group = availableGroups.includes(groupChoice)
+    ? groupChoice
+    : availableGroups.includes('default')
+      ? 'default'
+      : availableGroups[0];
   const [issuedKey, setIssuedKey] = useState('');
   const [revoking, setRevoking] = useState<GatewayKey>();
   const [busy, setBusy] = useState<'save' | 'issue' | 'revoke' | null>(null);
@@ -220,14 +227,14 @@ function GatewaySettingsContent() {
   async function issue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !name.trim() || !data?.configured) return;
-    const routeGroup = new FormData(event.currentTarget).get('routeGroup');
+    const form = new FormData(event.currentTarget);
     setBusy('issue');
     setFailure('');
     setFeedback('');
     try {
       const result = await post<{ key: string }>(`${adminPath}/keys`, {
         name: name.trim(),
-        ...(routeGroup && { routeGroup: String(routeGroup) }),
+        ...(group && { routeGroup: group, ...readDeviceRoute(form) }),
       });
       setIssuedKey(result.key);
       setName('');
@@ -273,8 +280,8 @@ function GatewaySettingsContent() {
     <div className="page openai-gateway">
       <PageHeader
         eyebrow="管理员设置"
-        title="OpenAI API 转发"
-        description="为每台开发机签发单独的设备密钥，请求通过本站转发到 OpenAI。"
+        title="Codex 转发"
+        description="管理上游密钥、月度预算和设备路由。"
         action={
           <a className="button" href="#/usage/openai-gateway">
             查看转发看板
@@ -293,7 +300,7 @@ function GatewaySettingsContent() {
           {pool.data && (
             <PoolSettings pool={pool.data} reload={pool.reload} updated={reload}>
               <p className="small muted">
-                保存第一把密钥即可开始转发。如需同时设置预算和分组，可选择「添加上游密钥」。
+                下方可快速接入 OpenAI 官方服务。其他服务请选择「添加上游密钥」中的「自定义」。
               </p>
               <form className="openai-gateway-form" onSubmit={saveConfig}>
                 <label>
@@ -327,69 +334,10 @@ function GatewaySettingsContent() {
             </>
           )}
           <section className="panel openai-gateway-panel">
-            <h2>开发机接入</h2>
-            <label>
-              接口地址
-              <input readOnly value={baseUrl} onFocus={(event) => event.currentTarget.select()} />
-            </label>
-            <button className="button" onClick={() => void copyAddress()}>
-              <Copy size={15} aria-hidden="true" />
-              复制接口地址
-            </button>
-            {data.configured ? (
-              <form className="openai-gateway-form" onSubmit={issue}>
-                <label>
-                  设备名称
-                  <input
-                    name="name"
-                    placeholder="例如：工作笔记本"
-                    maxLength={80}
-                    required
-                    value={name}
-                    onChange={(event) => setName(event.target.value)}
-                    disabled={!!busy}
-                  />
-                </label>
-                {availableGroups.length > 0 && (
-                  <label>
-                    设备路由组
-                    <select
-                      name="routeGroup"
-                      disabled={!!busy}
-                      defaultValue={
-                        availableGroups.includes('default') ? 'default' : availableGroups[0]
-                      }
-                    >
-                      {availableGroups.map((group) => (
-                        <option key={group}>{group}</option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <button className="button primary" disabled={!!busy || !name.trim()}>
-                  {busy === 'issue' ? '签发中…' : '签发设备密钥'}
-                </button>
-              </form>
-            ) : (
-              <p className="small muted">保存 OpenAI 密钥后即可签发设备密钥。</p>
-            )}
-            {location.origin === driftOrigin && <CodexTerminalSetup />}
-            <details>
-              <summary>将已有的 codex-drift 配置导入 CC Switch</summary>
-              <p className="small muted">
-                在已配置的开发机上运行以下命令，再在装有 CC Switch 的电脑上打开生成的 HTML。
-                文件包含这台设备的密钥。
-              </p>
-              <code className="openai-gateway-command">
-                curl -fsSL https://drift.kakamlab.com/export-cc-switch.sh | bash
-              </code>
-              <a href="/export-cc-switch.sh" download>
-                下载配置导出脚本
-              </a>
-            </details>
-          </section>
-          <section className="panel openai-gateway-panel">
-            <h2>已签发的密钥</h2>
+            <div className="gateway-pool-heading">
+              <h2>设备路由</h2>
+              <span className="small muted">{data.keys.length} 台设备</span>
+            </div>
             {data.keys.length ? (
               <ul className="openai-gateway-keys">
                 {data.keys.map((key) => {
@@ -397,6 +345,14 @@ function GatewaySettingsContent() {
                   const fixed = pool.data?.upstreams.find(
                     (row) => row.id === device?.fixedUpstreamId,
                   );
+                  const accounts = pool.data?.accounts ?? [];
+                  const fixedAccount = accounts.find((account) => account.id === fixed?.id);
+                  const status = fixedAccount ? accountStatus(fixedAccount) : 'ready';
+                  const order =
+                    device?.upstreamOrder
+                      ?.map((id) => accounts.find((row) => row.id === id))
+                      .filter((row) => !!row) ?? [];
+                  const preferred = order.find((row) => accountStatus(row) === 'ready');
                   return (
                     <li key={key.id}>
                       <div>
@@ -410,15 +366,43 @@ function GatewaySettingsContent() {
                         </p>
                         {device && (
                           <p className="small muted">
-                            路由组 {device.routeGroup} · {fixed ? `固定 ${fixed.name}` : '自动路由'}
-                            {fixed && (!fixed.enabled || fixed.state !== 'ready') && (
+                            路由组 {device.routeGroup} ·{' '}
+                            {fixed
+                              ? `固定 ${fixed.name}`
+                              : order.length
+                                ? '主备顺序'
+                                : device.allowCustomUpstreams
+                                  ? '自动均衡 · 含自定义'
+                                  : '自动均衡 · 仅官方'}
+                            {fixed && status === 'ready' && ' · 不自动切换'}
+                            {fixed && status !== 'ready' && (
                               <span className="gateway-account-alert">
                                 {' '}
-                                · {statusLabel(fixed.enabled ? fixed.state : 'disabled')}
+                                · {statusLabel(status)}
                                 ，固定路由不会自动换 Key
                               </span>
                             )}
                           </p>
+                        )}
+                        {order.length > 0 && (
+                          <ol className="gateway-path" aria-label={key.name + ' 的主备顺序'}>
+                            {order.map((row) => {
+                              const state = accountStatus(row);
+                              return (
+                                <li key={row.id} data-priority={row === preferred}>
+                                  <span>
+                                    {row.name}
+                                    {row === preferred && ' · 优先'}
+                                  </span>
+                                  {state !== 'ready' && (
+                                    <span className="gateway-account-alert">
+                                      {statusLabel(state)}
+                                    </span>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ol>
                         )}
                       </div>
                       <div className="gateway-pool-actions">
@@ -452,6 +436,71 @@ function GatewaySettingsContent() {
               <p className="muted small">尚未签发开发机密钥。</p>
             )}
           </section>
+          {pool.data && <LedgerSettings pool={pool.data} reload={pool.reload} />}
+          <section className="panel openai-gateway-panel">
+            <h2>开发机接入</h2>
+            <label>
+              接口地址
+              <input readOnly value={baseUrl} onFocus={(event) => event.currentTarget.select()} />
+            </label>
+            <button className="button" onClick={() => void copyAddress()}>
+              <Copy size={15} aria-hidden="true" />
+              复制接口地址
+            </button>
+            {data.configured ? (
+              <form className="openai-gateway-form" onSubmit={issue}>
+                <label>
+                  设备名称
+                  <input
+                    name="name"
+                    placeholder="例如：工作笔记本"
+                    maxLength={80}
+                    required
+                    value={name}
+                    onChange={(event) => setName(event.target.value)}
+                    disabled={!!busy}
+                  />
+                </label>
+                {availableGroups.length > 0 && (
+                  <label>
+                    设备路由组
+                    <select
+                      name="routeGroup"
+                      disabled={!!busy}
+                      value={group}
+                      onChange={(e) => setGroupChoice(e.target.value)}
+                    >
+                      {availableGroups.map((group) => (
+                        <option key={group}>{group}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {pool.data && group && (
+                  <DeviceRouteFields key={group} group={group} pool={pool.data} />
+                )}
+                <button className="button primary" disabled={!!busy || !name.trim() || !pool.data}>
+                  {busy === 'issue' ? '签发中…' : '签发设备密钥'}
+                </button>
+              </form>
+            ) : (
+              <p className="small muted">保存上游密钥后即可签发设备密钥。</p>
+            )}
+            {location.origin === driftOrigin && <CodexTerminalSetup />}
+            <details>
+              <summary>将已有的 codex-drift 配置导入 CC Switch</summary>
+              <p className="small muted">
+                在已配置的开发机上运行以下命令，再在装有 CC Switch 的电脑上打开生成的 HTML。
+                文件包含这台设备的密钥。
+              </p>
+              <code className="openai-gateway-command">
+                curl -fsSL https://drift.kakamlab.com/export-cc-switch.sh | bash
+              </code>
+              <a href="/export-cc-switch.sh" download>
+                下载配置导出脚本
+              </a>
+            </details>
+          </section>
         </>
       )}
       {!revoking && <ErrorNote text={failure} />}
@@ -464,6 +513,7 @@ function GatewaySettingsContent() {
         <DeviceRouteDialog
           device={routing}
           upstreams={pool.data.upstreams}
+          accounts={pool.data.accounts}
           saved={pool.reload}
           close={() => setRouting(undefined)}
         />

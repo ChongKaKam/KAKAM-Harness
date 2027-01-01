@@ -1,6 +1,6 @@
 # Codex Web
 
-Codex Web 是面向一位指定管理员的可选工作区插件。它通过 KAKAM Monitor 管理的 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 运行独立项目。普通网页对话继续使用「模型与接入」。开发机使用的 OpenAI API 转发、转发账本和 Codex Web 各自独立。
+Codex Web 是面向一位指定管理员的可选工作区插件。它通过 KAKAM Monitor 管理的 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 运行独立项目。普通网页对话继续使用「模型与接入」。开发机使用的 Codex 转发、转发账本和 Codex Web 各自独立。
 
 ## 使用
 

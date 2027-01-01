@@ -141,6 +141,9 @@ test('two SDK devices can trace their own receipts through to separate live bala
     await page.goto(origin + '/#/usage/openai-gateway');
     const first = page.getByRole('article', { name: '上游 A 的费用' });
     const second = page.getByRole('article', { name: '上游 B 的费用' });
+    await first.locator('summary').click();
+    await second.locator('summary').click();
+    await expect(first.getByText(/独立估算余额/)).toBeVisible();
     await expect(first).toContainText('$9.99862');
     await expect(second).toContainText('$9.99924');
     await expect(page.getByRole('region', { name: '转发费用' })).toContainText('$0.00214');
@@ -148,7 +151,6 @@ test('two SDK devices can trace their own receipts through to separate live bala
     await expect(devices.getByRole('listitem').filter({ hasText: '终端 B' })).toContainText(
       'HTTP 400',
     );
-    await second.locator('summary').click();
     await expect(second).toContainText('#' + receipt.slice(0, 8));
     await expect(second).toContainText('220 Token');
     await expect(page.getByText(/待核对|确认入账|核对未结/)).toHaveCount(0);

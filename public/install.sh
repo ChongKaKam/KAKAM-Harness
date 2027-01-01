@@ -230,6 +230,8 @@ def check(option):
                for ref in ([device] if upstream is None else [device, upstream])):
         fail("无法识别 Drift 检查回执。")
     route = "自动路由" if upstream is None else "固定上游 #" + upstream
+    if result.get("routeMode") == "ordered":
+        route = "主备顺序"
     print("已到达 Drift · 设备 #" + device + " · " + route, flush=True)
     status = result.get("status")
     if status != "ready":

@@ -35,11 +35,13 @@ test('pool settings, manual balances and reviewed attempts respect owner, scope 
   const db = app.kernel.ctx.db;
   const owner = randomUUID(),
     second = randomUUID(),
-    member = randomUUID();
+    member = randomUUID(),
+    customOwner = randomUUID();
   for (const [id, role] of [
     [owner, 'admin'],
     [second, 'admin'],
     [member, 'user'],
+    [customOwner, 'admin'],
   ]) {
     db.run(
       'INSERT INTO users(id,username,display_name,password_hash,role) VALUES(?,?,?,?,?)',
@@ -87,6 +89,51 @@ test('pool settings, manual balances and reviewed attempts respect owner, scope 
     return String((await res.json()).id);
   }
   assert.equal((await req(member, '/pool')).status, 403);
+  const customTarget = {
+    name: 'vendor',
+    apiKey: 'fixture-vendor-only',
+    baseUrl: 'https://relay.example.test/v1',
+  };
+  assert.equal(
+    (
+      await req(customOwner, '/upstreams', 'POST', {
+        ...customTarget,
+        baseUrl: customTarget.baseUrl + '/' + customTarget.apiKey,
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (await req(customOwner, '/upstreams', 'POST', { ...customTarget, organization: 'org-A' }))
+      .status,
+    400,
+  );
+  const firstCustom = await req(customOwner, '/upstreams', 'POST', customTarget);
+  assert.equal(firstCustom.status, 201);
+  const customId = (await firstCustom.json()).id;
+  assert.equal((await read(customOwner)).upstreams[0].isDefault, false);
+  assert.equal((await req(customOwner, '/keys', 'POST', { name: 'unapproved' })).status, 400);
+  for (const route of [
+    { fixedUpstreamId: customId },
+    { upstreamOrder: [customId] },
+    { allowCustomUpstreams: true },
+  ]) {
+    assert.equal(
+      (await req(customOwner, '/keys', 'POST', { name: 'approved', ...route })).status,
+      201,
+    );
+  }
+  assert.equal(
+    (await req(customOwner, '/config', 'PUT', { apiKey: 'fixture-official-only' })).status,
+    200,
+  );
+  const separate = (await read(customOwner)).upstreams;
+  assert.equal(separate.length, 2);
+  assert.equal(separate[0].source, 'official');
+  assert.equal(separate[0].isDefault, true);
+  assert.equal(separate[1].id, customId);
+  assert.equal(separate[1].baseUrl, customTarget.baseUrl);
+  assert.equal(probeCount, 0);
   const a = await add(owner, 'first'),
     b = await add(owner, 'second'),
     other = await add(second, 'foreign');
@@ -112,6 +159,42 @@ test('pool settings, manual balances and reviewed attempts respect owner, scope 
   assert.equal(JSON.stringify(pool).includes(bearer), false);
   assert.equal(pool.upstreams.length, 2);
   const route = '/keys/' + pool.devices[0].id + '/route';
+  const sequential = { routeGroup: 'dev', fixedUpstreamId: null, upstreamOrder: [b, a] };
+  for (const invalid of [
+    { ...sequential, fixedUpstreamId: a },
+    { ...sequential, upstreamOrder: [b, b] },
+    { ...sequential, upstreamOrder: [b, other] },
+    { ...sequential, routeGroup: 'unknown' },
+  ]) {
+    assert.equal((await req(owner, route, 'PATCH', invalid)).status, 400);
+    assert.equal((await req(owner, '/keys', 'POST', { ...invalid, name: 'blocked' })).status, 400);
+  }
+  assert.equal((await req(owner, route, 'PATCH', sequential)).status, 200);
+  assert.equal(
+    (await req(owner, route, 'PATCH', { routeGroup: 'dev', fixedUpstreamId: null })).status,
+    409,
+  );
+  assert.deepEqual((await read()).devices[0].upstreamOrder, [b, a]);
+  assert.equal((await req(owner, path, 'PATCH', { routeGroup: 'new-group' })).status, 409);
+  assert.equal((await read()).upstreams[0].routeGroup, 'dev');
+  for (const resetDay of [0, 32, 1.5, '5']) {
+    assert.equal((await req(owner, path, 'PATCH', { resetDay })).status, 400);
+  }
+  assert.equal(
+    (await req(owner, path, 'PATCH', { resetDay: 31, monthlyBudgetUsd: 23, budgetMode: 'metered' }))
+      .status,
+    200,
+  );
+  assert.equal((await req(owner, path, 'PATCH', { weight: 4 })).status, 200);
+  const period = await read();
+  assert.equal(period.upstreams[0].resetDay, 31);
+  assert.equal(period.upstreams[0].budgetMode, 'metered');
+  const account = period.accounts.find((k) => k.id === a)!;
+  assert.equal(account.budgetMode, 'metered');
+  assert.equal(account.remainingBudgetUsd, 23);
+  assert.ok(account.cycleStartedAt <= Date.now() && account.nextResetAt > Date.now());
+  assert.equal((await req(owner, path, 'PATCH', { resetDay: null })).status, 200);
+  assert.equal((await read()).upstreams[0].resetDay, null);
   assert.equal(
     (await req(owner, route, 'PATCH', { routeGroup: 'dev', fixedUpstreamId: other })).status,
     404,
@@ -137,6 +220,12 @@ test('pool settings, manual balances and reviewed attempts respect owner, scope 
     200,
   );
   assert.equal((await read()).upstreams[0].state, 'exhausted');
+  db.run(
+    "UPDATE openai_gateway_upstreams SET state='invalid',state_reason='invalid_api_key' WHERE id=?",
+    b,
+  );
+  assert.equal((await req(owner, '/upstreams/' + b + '/recover', 'POST')).status, 200);
+  assert.equal((await read()).upstreams.find((k) => k.id === b)?.state, 'exhausted');
   const addedDuringOutage = await add(owner, 'new-same-org');
   assert.equal(
     (await read()).upstreams.find((k) => k.id === addedDuringOutage)?.state,
@@ -169,6 +258,7 @@ test('pool settings, manual balances and reviewed attempts respect owner, scope 
   const updated = await read();
   assert.equal(updated.upstreams.find((k) => k.id === a)?.monthlyBudgetUsd, 12.345678);
   assert.equal(updated.devices[0].fixedUpstreamId, a);
+  assert.deepEqual(updated.devices[0].upstreamOrder, []);
   assert.equal(updated.devices[0].routeGroup, 'new-group');
   const models = await req(owner, path + '/test', 'POST');
   assert.equal(models.status, 200);

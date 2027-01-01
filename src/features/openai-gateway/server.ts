@@ -4,6 +4,7 @@ import { createKeyRouter, resolveGatewayDevice } from './keys';
 import { recordActivity } from './device-activity';
 import { createGatewayPriceRouter } from './gateway-pricing';
 import { createProxyRouter } from './proxy';
+import { createUpstreamClient } from './upstream';
 import { manifest } from './manifest';
 export { manifest };
 
@@ -33,8 +34,10 @@ export function createGatewayFeature(secret: string, maxConcurrentRequests?: num
     inject: ['db', 'http', 'kernel'],
     apply(ctx: Context) {
       const vault = new SecretVault(secret);
-      const admin = createKeyRouter(ctx, vault);
-      const proxy = createProxyRouter(ctx, vault, { maxConcurrentRequests });
+      const upstream = createUpstreamClient();
+      ctx.effect(() => () => upstream.destroy());
+      const admin = createKeyRouter(ctx, vault, upstream);
+      const proxy = createProxyRouter(ctx, vault, { maxConcurrentRequests, upstream });
       ctx.effect(() => ctx.http.register(admin));
       ctx.effect(() => ctx.http.register(createGatewayPriceRouter(ctx)));
       ctx.effect(() => ctx.http.register(proxy));

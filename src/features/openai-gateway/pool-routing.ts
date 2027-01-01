@@ -8,8 +8,13 @@ import { GatewayInputError } from './request-validation';
 import { HttpError } from '../../kernel/http';
 import { estimateGatewayReservation, readGatewayCost } from './gateway-pricing';
 import type { RelayResult, UpstreamFailure } from './proxy-response';
-import { balanceStaleMs } from './pool-types';
-import { monthStart } from './key-accounts';
+import { balanceStaleMs, officialBaseUrl } from './pool-types';
+import {
+  clearRenewedQuota,
+  cycleKeysCte,
+  cycleWindows,
+  organizationBalancesCte,
+} from './billing-cycle';
 
 export type GatewayBody = Record<string, unknown> & { model: string };
 interface Boundary {
@@ -19,14 +24,15 @@ interface Boundary {
   region: string;
 }
 export interface PoolKey extends Boundary {
+  base_url: string;
   encrypted_key: string;
   models_json: string;
-  state: string;
+  effective_state: string;
   cooldown_until: number | null;
   enabled: number;
   weight: number;
   budget_micros: number | null;
-  budget_mode: string;
+  effective_budget_mode: string;
   used: number;
   organizationUsed: number | null;
   active: number;
@@ -106,13 +112,13 @@ function relatedBindings(db: Database, device: GatewayDevice, route: SessionRout
 
 function candidates(db: Database, device: GatewayDevice, now: number) {
   return db.all<PoolKey>(
-    `WITH charges AS (
+    `WITH ${cycleKeysCte}, charges AS (
        SELECT a.upstream_id,COALESCE(NULLIF(a.organization,''),k.organization) AS organization,
-         a.cost_micros,CASE WHEN a.status='pending' OR (k.budget_mode='enforce' AND k.budget_micros IS NOT NULL)
+         a.cost_micros,CASE WHEN a.status='pending' OR (k.effective_budget_mode='enforce' AND k.budget_micros IS NOT NULL)
            THEN a.reserved_micros ELSE 0 END AS reserved_micros,a.status
-       FROM openai_gateway_attempts a JOIN openai_gateway_upstreams k
+       FROM openai_gateway_attempts a JOIN cycle_keys k
          ON k.id=a.upstream_id AND k.user_id=a.user_id AND k.route_group=?
-       WHERE a.user_id=? AND a.started_at>=?
+       WHERE a.user_id=? AND a.started_at>=k.cycle_start
      ), monthly AS (
        SELECT upstream_id, SUM(COALESCE(cost_micros,0)+reserved_micros) AS used,
          SUM(status='pending') AS active,COUNT(*) AS requests
@@ -120,30 +126,31 @@ function candidates(db: Database, device: GatewayDevice, now: number) {
      ), organizations AS (
        SELECT organization, SUM(COALESCE(cost_micros,0)+reserved_micros) AS used
        FROM charges WHERE organization!='' GROUP BY organization
-     ), balances AS (
-       SELECT b.organization,CASE WHEN p.pause_when_stale=1 AND b.confirmed_at<?
-         THEN 0 ELSE b.balance_micros-COALESCE(SUM(COALESCE(a.cost_micros,0)+a.reserved_micros),0) END AS balance
-       FROM openai_gateway_balances b LEFT JOIN openai_gateway_balance_policies p
-         ON p.user_id=b.user_id AND p.organization=b.organization
-       LEFT JOIN openai_gateway_attempts a
-         ON a.user_id=b.user_id AND a.organization=b.organization
-         AND (a.started_at>=b.confirmed_at OR a.status='pending' OR a.ended_at>=b.confirmed_at)
-       WHERE b.user_id=? GROUP BY b.organization
-     ) SELECT u.*, COALESCE(m.used,0) AS used,COALESCE(m.active,0) AS active,
-         COALESCE(m.requests,0) AS requests,b.balance,o.used AS organizationUsed FROM openai_gateway_upstreams u
+     ), ${organizationBalancesCte} SELECT u.*, COALESCE(m.used,0) AS used,COALESCE(m.active,0) AS active,
+         COALESCE(m.requests,0) AS requests,b.balance,o.used AS organizationUsed FROM cycle_keys u
        LEFT JOIN organizations o ON o.organization=u.organization
        LEFT JOIN monthly m ON m.upstream_id=u.id LEFT JOIN balances b ON b.organization=u.organization
+       LEFT JOIN json_each(?) ranks ON ranks.value=u.id
        WHERE u.user_id=? AND u.route_group=? AND ((? IS NULL AND u.legacy_only=0) OR u.id=?)
-       ORDER BY u.created_at,u.id`,
+         AND (?=0 OR ranks.key IS NOT NULL)
+         AND (u.base_url=? OR ?=1)
+       ORDER BY ranks.key,u.created_at,u.id`,
+    cycleWindows(now),
+    device.userId,
     device.routeGroup,
     device.userId,
-    monthStart(now),
     now - balanceStaleMs,
     device.userId,
+    JSON.stringify(device.upstreamOrder),
     device.userId,
     device.routeGroup,
     device.fixedUpstreamId,
     device.fixedUpstreamId,
+    device.upstreamOrder.length,
+    officialBaseUrl,
+    Number(
+      !!device.fixedUpstreamId || device.upstreamOrder.length > 0 || device.allowCustomUpstreams,
+    ),
   );
 }
 
@@ -166,7 +173,8 @@ function readyKeys(db: Database, device: GatewayDevice, keys: PoolKey[], now: nu
   const until = new Map(limits.map((l) => [l.scope, l.until_ms]));
   let earliest = Infinity;
   const ready = keys.filter((key) => {
-    if (!key.enabled || key.state === 'exhausted' || key.state === 'invalid') return false;
+    if (!key.enabled || key.effective_state === 'exhausted' || key.effective_state === 'invalid')
+      return false;
     const retryAt = Math.max(key.cooldown_until ?? 0, until.get(sharedScope(key)) ?? 0);
     if (retryAt <= now) return true;
     earliest = Math.min(earliest, retryAt);
@@ -174,7 +182,7 @@ function readyKeys(db: Database, device: GatewayDevice, keys: PoolKey[], now: nu
   });
   if (!ready.length && Number.isFinite(earliest))
     throw new PoolUnavailable(
-      'OpenAI temporarily rate-limited available upstream keys.',
+      'Available upstream keys are temporarily rate-limited.',
       earliest,
       'cooldown',
     );
@@ -187,9 +195,9 @@ function readyKeys(db: Database, device: GatewayDevice, keys: PoolKey[], now: nu
         ? 'route_unavailable'
         : !enabled.length
           ? 'disabled'
-          : enabled.every((k) => k.state === 'exhausted')
+          : enabled.every((k) => k.effective_state === 'exhausted')
             ? 'exhausted'
-            : enabled.every((k) => k.state === 'invalid')
+            : enabled.every((k) => k.effective_state === 'invalid')
               ? 'invalid'
               : 'route_unavailable',
     );
@@ -197,13 +205,59 @@ function readyKeys(db: Database, device: GatewayDevice, keys: PoolKey[], now: nu
   return ready;
 }
 
+// A device may be revoked or narrowed while awaiting any upstream response.
+function requireDeviceRoute(db: Database, device: GatewayDevice) {
+  const authorized = db.get<{ id: string }>(
+    `SELECT k.id FROM openai_gateway_keys k JOIN users u ON u.id=k.user_id
+    WHERE k.id=? AND k.user_id=? AND k.route_group=? AND k.fixed_upstream_id IS ? AND k.upstream_order=? AND k.allow_custom_upstreams=?
+      AND u.role='admin' AND u.active=1`,
+    device.deviceId,
+    device.userId,
+    device.routeGroup,
+    device.fixedUpstreamId,
+    JSON.stringify(device.upstreamOrder),
+    Number(device.allowCustomUpstreams),
+  );
+  if (!authorized) throw new HttpError(401, '转发 Key 无效或已撤销');
+}
+
 export function catalogKeys(db: Database, device: GatewayDevice) {
   const now = Date.now();
   return readyKeys(db, device, candidates(db, device, now), now).filter(
     (key) =>
       (key.balance === null || key.balance > 0) &&
-      (key.budget_mode !== 'enforce' || key.budget_micros === null || key.used < key.budget_micros),
+      (key.effective_budget_mode === 'warn' ||
+        key.budget_micros === null ||
+        key.used < key.budget_micros),
   );
+}
+
+// One snapshot per GET /models. Reuse the ledger totals between network calls
+// unless this SQLite connection or another writer changed data, or a balance aged out.
+export function catalogSnapshot(db: Database, device: GatewayDevice) {
+  let revision: string | undefined;
+  let keys = new Map<string, PoolKey>();
+  return () => {
+    requireDeviceRoute(db, device);
+    const { version } = db.get<{ version: string }>(
+      `SELECT total_changes() || ':' || data_version || ':' || (
+        SELECT COUNT(*) FROM openai_gateway_balances WHERE user_id=? AND confirmed_at<?
+      ) AS version FROM pragma_data_version`,
+      device.userId,
+      Date.now() - balanceStaleMs,
+    )!;
+    if (version !== revision) {
+      try {
+        keys = new Map(catalogKeys(db, device).map((key) => [key.id, key]));
+      } catch (error) {
+        // A rejection can exhaust the last key. Let the caller return its original error.
+        if (!revision || !(error instanceof PoolUnavailable)) throw error;
+        keys = new Map();
+      }
+      revision = version;
+    }
+    return keys;
+  };
 }
 
 function sameProject(a: Boundary, b: Boundary) {
@@ -232,14 +286,14 @@ function ambiguousHistory(): never {
   throw new GatewayInputError(
     'encrypted_history_route_unknown',
     'input',
-    'Drift cannot identify the OpenAI project for this encrypted history. In gateway settings, pin this device to the original OpenAI key and resume the same conversation. If the keys share a project, configure its organization and project IDs.',
+    'Drift cannot identify the upstream for this encrypted history. In gateway settings, pin this device to the original upstream key and resume the conversation. For OpenAI keys in the same project, configure the organization and project IDs.',
   );
 }
 function conflictingHistory(): never {
   throw new GatewayInputError(
     'encrypted_history_scope_conflict',
     'input',
-    'This encrypted history has no compatible key for the requested model in the device route. Restore access to the original OpenAI project and region, or start a new conversation.',
+    'This encrypted history has no compatible key for the requested model in the device route. Restore access to the original upstream and region, or start a new conversation.',
   );
 }
 // Balance independent billing organizations first, then credentials within that organization.
@@ -299,22 +353,12 @@ export function reserveAttempt(
   endpoint: string,
   requestId: string,
   route: SessionRoute,
-  previous?: PoolAttempt,
+  previous: readonly PoolAttempt[] = [],
   catalogAllows?: (key: PoolKey, model: string) => boolean,
 ): PoolAttempt {
   return db.transaction(() => {
     const now = Date.now();
-    // A device can be revoked or narrowed between the first attempt and its fallback.
-    const authorized = db.get<{ id: string }>(
-      `SELECT k.id FROM openai_gateway_keys k JOIN users u ON u.id=k.user_id
-      WHERE k.id=? AND k.user_id=? AND k.route_group=? AND k.fixed_upstream_id IS ?
-        AND u.role='admin' AND u.active=1`,
-      device.deviceId,
-      device.userId,
-      device.routeGroup,
-      device.fixedUpstreamId,
-    );
-    if (!authorized) throw new HttpError(401, '转发 Key 无效或已撤销');
+    requireDeviceRoute(db, device);
     const pool = candidates(db, device, now);
     const keys = pool.filter(
       (k) => allowsModel(k, body.model) && (catalogAllows?.(k, body.model) ?? true),
@@ -353,23 +397,26 @@ export function reserveAttempt(
       compatible = keys.filter((key) => required.every((origin) => matchesOrigin(origin, key)));
       if (!compatible.length && required.length) conflictingHistory();
     } else if (binding) compatible = keys.filter((k) => k.region === binding.region);
-    if (previous)
+    const first = previous[0]?.key;
+    if (first) {
+      const attempted = new Set(previous.map((attempt) => attempt.key.id));
       compatible = compatible.filter(
         (k) =>
-          k.id !== previous.key.id &&
-          k.region === previous.key.region &&
-          (!encrypted || sameProject(previous.key, k)),
+          !attempted.has(k.id) &&
+          k.region === first.region &&
+          (!encrypted || sameProject(first, k)),
       );
+    }
     const ready = readyKeys(db, device, compatible, now);
     const estimate = estimateGatewayReservation(db, device.userId, body);
     const hold = (key: PoolKey) =>
-      key.budget_mode === 'enforce' && key.budget_micros !== null
+      key.effective_budget_mode === 'enforce' && key.budget_micros !== null
         ? estimate.constrainedMicros
         : estimate.reservedMicros;
     const eligible = ready.filter((key) => {
       const reserve = hold(key);
       if (
-        key.budget_mode === 'enforce' &&
+        key.effective_budget_mode !== 'warn' &&
         key.budget_micros !== null &&
         (reserve === null ||
           key.used >= key.budget_micros ||
@@ -384,7 +431,9 @@ export function reserveAttempt(
         undefined,
         'budget',
       );
+    // An explicit order wins over load and cache affinity, but only after scope and budget checks.
     const key =
+      (device.upstreamOrder.length > 0 && eligible[0]) ||
       (binding && binding.expires_at > now && eligible.find((k) => k.id === binding.id)) ||
       (route.parent &&
         related
@@ -400,7 +449,7 @@ export function reserveAttempt(
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       id,
       requestId,
-      previous ? 2 : 1,
+      previous.length + 1,
       device.userId,
       device.deviceId,
       key.id,
@@ -485,19 +534,25 @@ const quotaCodes = new Set([
 export function isQuotaRejection(failure: UpstreamFailure) {
   return (
     failure.beforeGeneration &&
-    [400, 402, 403, 429].includes(failure.status) &&
+    [200, 400, 402, 403, 429].includes(failure.status) &&
     quotaCodes.has(failure.code ?? '')
   );
 }
 
-function markFailure(db: Database, device: GatewayDevice, key: PoolKey, failure: UpstreamFailure) {
+export function markFailure(
+  db: Database,
+  device: GatewayDevice,
+  key: PoolKey,
+  failure: UpstreamFailure,
+) {
   // Ignore errors from a credential replaced by the administrator while this call was in flight.
   if (
     !db.get(
-      'SELECT id FROM openai_gateway_upstreams WHERE user_id=? AND id=? AND encrypted_key=? AND organization=? AND project=?',
+      'SELECT id FROM openai_gateway_upstreams WHERE user_id=? AND id=? AND encrypted_key=? AND base_url=? AND organization=? AND project=?',
       device.userId,
       key.id,
       key.encrypted_key,
+      key.base_url,
       key.organization,
       key.project,
     )
@@ -513,10 +568,16 @@ function markFailure(db: Database, device: GatewayDevice, key: PoolKey, failure:
       clause = 'organization=? AND project=?';
       scope = [key.organization, key.project];
     }
+    // A late project refusal cannot narrow a concurrent organization-wide block.
+    if (key.organization && failure.code === 'project_spend_limit_exceeded') {
+      clearRenewedQuota(db, device.userId);
+      clause += " AND (state!='exhausted' OR state_reason='project_spend_limit_exceeded')";
+    }
     db.run(
-      `UPDATE openai_gateway_upstreams SET state='exhausted',state_reason=?,cooldown_until=NULL
+      `UPDATE openai_gateway_upstreams SET state='exhausted',state_reason=?,exhausted_at=?,cooldown_until=NULL
       WHERE user_id=? AND ${clause} AND state!='invalid'`,
       failure.code,
+      Date.now(),
       device.userId,
       ...scope,
     );
@@ -540,9 +601,12 @@ function markFailure(db: Database, device: GatewayDevice, key: PoolKey, failure:
       until,
     );
     db.run(
-      `UPDATE openai_gateway_upstreams SET state='cooldown',state_reason='rate_limit_exceeded',
+      `WITH ${cycleKeysCte}
+      UPDATE openai_gateway_upstreams SET state='cooldown',state_reason='rate_limit_exceeded',exhausted_at=NULL,
       cooldown_until=MAX(COALESCE(cooldown_until,0),?) WHERE user_id=? AND (id=? OR (organization=? AND organization!=''))
-      AND state IN ('ready','cooldown')`,
+      AND id IN (SELECT id FROM cycle_keys WHERE effective_state IN ('ready','cooldown'))`,
+      cycleWindows(Date.now()),
+      device.userId,
       until,
       device.userId,
       key.id,

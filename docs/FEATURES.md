@@ -324,16 +324,16 @@ ctx.effect(() => {
 
 卡片渲染、复制与交互见 [UI 指南](UI_GUIDE.md#信息中转站)。
 
-## OpenAI API 转发
+## Codex 转发
 
-`openai-gateway` 是独立的管理员插件，依赖 `db / http / kernel`。网页管理使用管理员登录 Cookie，SDK 使用 `Authorization: Bearer <Drift 设备密钥>`。管理员的 OpenAI Key 使用平台 SecretVault 和 APP_SECRET 加密后保存在 SQLite。转发的目的地固定为 `https://api.openai.com/v1`。[用户接入与 Codex 安装脚本](../README.md#在开发机上通过本站调用-openai)
+`openai-gateway` 是独立的管理员插件，依赖 `db / http / kernel`。网页管理使用管理员登录 Cookie，SDK 使用 `Authorization: Bearer <Drift 设备密钥>`。每把上游 Key 使用平台 SecretVault 和 APP_SECRET 加密后保存在 SQLite，与管理员配置的 Base URL 配对。功能更名保留插件 ID、设备密钥和下列 HTTP 路径。[用户接入与 Codex 安装脚本](../README.md#在开发机上接入-codex-转发)
 
 | 方法和路径                                  | 行为                                                                                            |
 | ------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `GET /api/admin/openai-gateway`             | 返回 `{configured, keys}`，包含本人设备的 ID、名称、显示前缀和签发时间                          |
-| `PUT /api/admin/openai-gateway/config`      | 传 `{apiKey}`，保存或轮换当前管理员的默认上游凭据，响应 `{ok:true}`                             |
+| `PUT /api/admin/openai-gateway/config`      | 传 `{apiKey}`，保存或轮换当前管理员的默认 OpenAI 官方凭据，响应 `{ok:true}`                     |
 | `GET /api/admin/openai-gateway/dashboard`   | 管理员本人转发调用的汇总与每日指标，`days` 可选 1、7、30、90，或提供 UTC 日期 `from` 和 `until` |
-| `POST /api/admin/openai-gateway/keys`       | 已配置时传 `{name}`，以 HTTP 201 一次性返回 `{key}`，设备密钥只存摘要和显示前缀                 |
+| `POST /api/admin/openai-gateway/keys`       | 传 `{name}` 和可选设备路由，以 HTTP 201 一次性返回 `{key}`，设备密钥只存摘要和显示前缀          |
 | `DELETE /api/admin/openai-gateway/keys/:id` | 按当前管理员与密钥 ID 撤销，后续请求立即失效                                                    |
 | `GET /api/openai/v1/drift/status`           | 校验设备与本地路由，返回 `deviceRef`、`upstreamRef` 和 `status`，不访问上游                     |
 | `GET /api/openai/v1/models`                 | 合并该设备获准且可用的上游模型目录，应用模型筛选                                                |
@@ -345,13 +345,17 @@ ctx.effect(() => {
 | 子路径                                                    | 行为                                                                                            |
 | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `GET /pool`                                               | 上游配置、设备绑定、组织余额与历史、按 Key 的当前账目 `accounts`                                |
-| `POST /upstreams`、`PATCH /upstreams/:id`                 | 添加、轮换、停用及调整模型、路由组、权重和月预算                                                |
-| `POST /upstreams/:id/test`、`POST /upstreams/:id/recover` | 只测试官方模型列表；管理员确认后恢复可调度状态                                                  |
-| `PATCH /keys/:id/route`                                   | 更改设备的路由组或固定上游；签发设备时也可传 `routeGroup` 和 `fixedUpstreamId`                  |
+| `POST /upstreams`、`PATCH /upstreams/:id`                 | 按 `name`、`baseUrl`、`apiKey` 添加上游，支持轮换、停用及调整模型、路由组、权重、月预算和重置日 |
+| `POST /upstreams/:id/test`、`POST /upstreams/:id/recover` | 分别用于读取已保存上游的模型列表和手动恢复可调度状态                                            |
+| `PATCH /keys/:id/route`                                   | 签发和修改均支持 `routeGroup`、`fixedUpstreamId`、`upstreamOrder`、`allowCustomUpstreams`       |
 | `PUT /upstreams/:id/balance`                              | 未配置组织时保存独立起算余额 `balanceUsd`、可选毫秒时间戳 `confirmedAt`。金额传 `null` 停止跟踪 |
 | `PUT /balances`                                           | 记录组织余额和确认时间，最新快照作为本地余额起点                                                |
 | `GET /prices`、`PUT /prices`                              | 查看当前有效费率，按模型、层级、输入长度门槛保存本地价格版本                                    |
 | `GET /reviews`、`POST /reviews/:id`                       | 兼容旧工具的管理员纠错接口，仅限本人费用不完整的终态尝试。自动计费不调用此接口                  |
+
+创建时省略 `baseUrl` 和旧数据升级时均默认 `https://api.openai.com/v1`。服务器按规范化后的完整地址推导 `source`（`official` 或 `custom`），在 `upstreams`、`accounts` 及看板的 Key 报表返回。仅 `upstreams` 提供地址。详见[上游地址和授权](OPENAI_GATEWAY_KEY_POOL_DESIGN.md#上游地址和授权)。
+
+`allowCustomUpstreams` 默认 `false`，仅自动均衡可设为 `true`，表示允许使用同组现有和未来的自定义服务。固定与顺序模式按显式选中的 ID 授权。签发设备时至少需要一个已启用、凭据可读且授权的上游。
 
 正式站的公开静态脚本 `/install.sh` 为当前用户的 Codex CLI 配置转发。脚本在终端读取设备密钥，也可沿用已有 `codex-drift` 的正式站连接，成功请求模型列表后才写入配置。设置页和设备密钥签发弹窗提供同一条命令。自建站点继续按本站地址生成独立启动器。只检查连接可用 `--check`、`--check-drift` 或 `--check-key`，见[终端接入检查](../README.md#检查开发机接入)。
 
@@ -359,21 +363,23 @@ ctx.effect(() => {
 
 每次请求重新校验设备密钥、签发人当前管理员身份和启用状态。模型 ID、工具能力、图像输入和模型额度由上游项目校验。本站聊天、模型管理的来源、授权与窗口设置仅用于站内功能。
 
-升级保留旧设备标识、密钥摘要和签发记录，将原单 Key 配置迁移为默认上游，对单独配置过的历史设备保留固定绑定。Codex 的同一线程和子代理可复用已确认的上游，网关按已发送加密历史的来源处理中断续问与模型切换。新会话按预算与权重分配。余额不足时优先改选，明确的上游配额拒绝允许在兼容且获准的候选中切换一次。处理范围和价格口径见[密钥池与本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md)。
+上游可设 `monthlyBudgetUsd`、`resetDay`（1–31 日，北京时间零点，短月取末日）与 `budgetMode`（`metered` 按预估切换、`enforce` 严格限额、`warn` 仅提醒）。`resetDay: null` 沿用 UTC 自然月和欠费后手动恢复。`accounts` 和看板 Key 提供 `cycleStartedAt`、`nextResetAt` 毫秒时间戳，原 `month*` 字段按该周期汇总。组织余额和暂停策略跨周期有效。
 
-网关强制 `store: false`，由客户端在工具续接和恢复会话时提交历史。Responses 按原字段和顺序转发消息、工具调用及结果，也识别 Codex 的代理消息（内联文本或密文）、携带密文的压缩历史、内联图片结果、推理设置更新和压缩触发项。工具可来自顶层声明、`additional_tools` 或客户端工具搜索的结果；使用 Responses Lite 时，网关向上游传递 CLI 发送的固定格式标志。图片生成工具可使用内联蒙版。实际可用能力取决于 CLI、模型与 OpenAI 项目。
+升级保留设备密钥和原路由。设备的 `upstreamOrder` 是同组上游 ID 的有序列表，至多 100 个且不得重复。非空时 `fixedUpstreamId` 必须为 `null`，只允许列出的上游，按顺序逐一选择。取消顺序并恢复组内自动均衡时须显式传 `upstreamOrder: []` 和 `fixedUpstreamId: null`。固定上游不跨 Key。自动均衡复用会话和子代理绑定。所有模式都须通过加密历史来源校验和预算检查。生成前遇到明确配额拒绝且未交付响应时可按授权依次切换，每把 Key 最多尝试一次。[密钥池与本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md)
+
+网关强制 `store: false`，由客户端在工具续接和恢复会话时提交历史。Responses 按原字段和顺序转发消息、工具调用及结果，也识别 Codex 的代理消息（内联文本或密文）、携带密文的压缩历史、内联图片结果、推理设置更新和压缩触发项。工具可来自顶层声明、`additional_tools` 或客户端工具搜索的结果；使用 Responses Lite 时，网关仅向 OpenAI 官方传递 CLI 发送的固定格式标志。图片生成工具可使用内联蒙版。实际可用能力取决于 CLI、模型与上游服务。
 
 项目文件 ID、已存储的历史引用（如 `item_reference`、`previous_response_id`）、后台任务、远端容器和文件检索超出当前转发范围。普通消息与结果可带标识符，所需内容仍须随请求发送。读取本地文件等操作在开发机执行。网关校验返回 HTTP 400，`error.code` 区分不支持的条目（`unsupported_item_type`）、缺字段的历史（`invalid_replay_item`）、存储引用（`stored_reference_not_supported`）等原因，`error.param` 指明位置，例如 `input[2].encrypted_content`。错误不会回显输入正文或密文。网关只记录出站请求用量、状态及归属，不创建站内对话或保存提示词、回答正文。
 
-并发按签发管理员合计，网关与网页聊天分别计数，均读取 `MAX_CONCURRENT_CHATS`（默认 5）。达到上限返回 429。上游连续 10 分钟无进展或单次转发达到 60 分钟会超时，客户端断开、停用插件或服务关闭会取消进行中的上游请求。每次出站生成各记一条 `[OpenAI Gateway] 模型名` 用量，按上游最新累计值记录，缺失字段保留 NULL。
+并发按签发管理员合计，网关与网页聊天分别计数，均读取 `MAX_CONCURRENT_CHATS`（默认 5）。达到上限返回 429。上游连续 10 分钟无进展或单次转发达到 60 分钟会超时，客户端断开、停用插件或服务关闭会取消进行中的上游请求。每次出站生成各记一条用量。数据库沿用 `[OpenAI Gateway] 模型名`，用量页显示 `[Codex 转发] 模型名`，按上游最新累计值记录，缺失字段保留 NULL。
 
 ### 转发看板指标
 
-`pool.billing` 按出站时段给出终态尝试的已记美元合计 `costUsd` 和计费不完整笔数 `unreviewedCalls`（沿用旧字段名，无审核要求）。没有可确认金额时为 `null`。本月在途预留 `reservedUsd` 与终态未覆盖的参考值 `uncertainUsd` 分开，`pendingCalls` 显示全部在途数。`pool.organizations` 按出站组织分组，缺失组织的记录在 API 中以空串单列，页面按各自 Key 展示。`pool.keys` 同时提供区间、本月、累计费用和可用预算。`pool.incompleteReasons` 按上游和原因汇总区间缺口。[本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md#费用预留和余额)
+`pool.billing` 按出站时段给出终态尝试的已记美元合计 `costUsd` 和计费不完整笔数 `unreviewedCalls`（沿用旧字段名，无审核要求）。没有可确认金额时为 `null`。本期在途预留 `reservedUsd` 与终态未覆盖的参考值 `uncertainUsd` 分开，`pendingCalls` 显示全部在途数。`pool.organizations` 按出站组织分组，缺失组织的记录在 API 中以空串单列，页面按各自 Key 展示。`pool.keys` 同时提供区间、本期、累计费用和可用预算。`pool.incompleteReasons` 按上游和原因汇总区间缺口。[本地账本](OPENAI_GATEWAY_KEY_POOL_DESIGN.md#费用预留和余额)
 
-`pool.deviceActivity` 包含本人仍有效的全部设备、当前绑定、区间与累计用量、最近实际出站、检查、模型列表和本地拦截。`pool.recentAttempts` 每把上游最多返回最近 5 条尝试，含在途，独立于时间筛选。响应头 `X-Drift-Request-Id` 对应同一设备请求的 `requestId`，切换上游时共用该编号。设备自检只返回设备 UUID 的前 8 个字符、固定上游的同长度编号（自动路由为 `null`）与粗略的本地可用状态。`ready` 不保证特定模型或请求可用。
+`pool.deviceActivity` 包含本人仍有效的全部设备、当前绑定、区间与累计用量、最近实际出站、检查、模型列表和本地拦截。`pool.recentAttempts` 每把上游最多返回最近 5 条尝试，含在途，独立于时间筛选。响应头 `X-Drift-Request-Id` 对应同一设备请求的 `requestId`，切换上游时共用该编号。设备自检返回设备 UUID 的前 8 个字符、固定上游的同长度编号（其他模式为 `null`）与粗略的本地可用状态。主备顺序另返回 `routeMode: "ordered"`，不暴露候选列表。`ready` 不保证特定模型或请求可用。
 
-看板按出站日期（UTC，旧版缺少出站时间时按完成日期）展示所选时段及逐日数据，仅计当前管理员实际发往 OpenAI、已有终态的生成请求。模型列表请求不参与统计。鉴权失败和本地并发拦截在出站前结束，上游拒绝的生成请求计入失败。每次出站调用单独计数，同一次 Codex 工具交互可能产生多次调用。
+看板按出站日期（UTC，旧版缺少出站时间时按完成日期）展示所选时段及逐日数据，仅计当前管理员实际发往已授权上游、已有终态的生成请求。模型列表请求不参与统计。鉴权失败和本地并发拦截在出站前结束，上游拒绝的生成请求计入失败。每次出站调用单独计数，同一次 Codex 工具交互可能产生多次调用。
 
 | 指标         | 口径                                                                                                                                          |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -427,7 +433,7 @@ Embedding 使用非流式可选 `embed`，结果为 `{ vectors: number[][], dime
 
 Gemini Interactions 通过 `x-goog-api-key` 鉴权，以分页 `GET /models` 探测，以 `POST /interactions?alt=sse` 生成。请求使用 `store: false` 并由站内构造 `input` 历史。工具续接保留模型步骤及签名，按调用 ID 添加 `function_result`。思考摘要与签名留在供应商协议数据中。用量采用 Google 累计上报，输出栏合计已上报的正文与思考 Token，总量直接使用 `total_tokens`。此模式接入 LLM 的文本、图片输入及工具调用。 [Google API 参考](https://aistudio.google.com/api-reference/interactions-api/create-interaction)
 
-升级时，平台在同一 SQLite 事务中将历史 `chat-completions` 来源转换为 `responses`，暂停并标记其中原本已启用的 LLM。管理员在「模型与接入」核对来源，可以选择支持的文本协议，测试具体模型，再手动启用。迁移保留模型 ID、授权、排序和历史用量；Embedding 和图片模型继续使用各自的专用端点。新建、编辑和草稿探测均拒绝显式传入旧文本协议。独立的 [OpenAI API 转发](#openai-api-转发) 面向外部 SDK，其 HTTP 接口独立于此处的 Harness。
+升级时，平台在同一 SQLite 事务中将历史 `chat-completions` 来源转换为 `responses`，暂停并标记其中原本已启用的 LLM。管理员在「模型与接入」核对来源，可以选择支持的文本协议，测试具体模型，再手动启用。迁移保留模型 ID、授权、排序和历史用量；Embedding 和图片模型继续使用各自的专用端点。新建、编辑和草稿探测均拒绝显式传入旧文本协议。独立的 [Codex 转发](#codex-转发) 面向外部 SDK，其 HTTP 接口独立于此处的 Harness。
 
 新增协议时同步共享 `ApiMode` / `apiModeLabels`、provider Zod、管理表单、ModelsService 映射与注册；已有协议值保持兼容。聊天、连通性测试、探测都传入来源的 apiMode，不在调用点硬编码 Adapter ID。如果未来协议需要独立于来源的 Adapter ID，再设计相应迁移。
 

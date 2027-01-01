@@ -39,6 +39,8 @@ models = os.environ.get("FIXTURE_MODELS", "gpt-5.4").split()
 reply = {"data":[{"id":name} for name in models]}
 if os.environ.get("FIXTURE_ENDPOINT"):
     reply = {"deviceRef":"ab121234", "upstreamRef":"abcd1010", "status":os.environ.get("FIXTURE_STATUS", "ready")}
+    if os.environ.get("FIXTURE_ORDERED"):
+        reply.update({"upstreamRef":None, "routeMode":"ordered"})
 print(json.dumps(reply) + "\\n" + os.environ["FIXTURE_HTTP"], end="")
 """
 
@@ -169,6 +171,11 @@ class TerminalInstaller(unittest.TestCase):
         self.assertTrue(self.probe.exists())
         self.assertIn("ab121234", output)
         self.assertIn("abcd1010", output)
+        self.env["FIXTURE_ORDERED"] = "yes"
+        code, output = self.run_check()
+        self.assertEqual(code, 0, output)
+        self.assertIn("主备顺序", output)
+        self.assertNotIn("固定上游", output)
         self.env["FIXTURE_STATUS"] = "exhausted"
         code, output = self.run_check()
         self.assertNotEqual(code, 0)

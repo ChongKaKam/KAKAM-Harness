@@ -1,10 +1,20 @@
 import { useState, type ReactNode } from 'react';
+import { CalendarDays, Plus, RefreshCw } from 'lucide-react';
+import { SegmentedControl } from '../../client/segmented-control';
+import { SourceTag } from './cycle-meter';
+import { UpstreamCard } from './upstream-card';
 import { api, patch, post } from '../../client/api';
 import { ErrorNote } from '../../client/components';
-import type { GatewayPool, PoolDevice, PoolUpstream, KeyAccount } from './pool-types';
+import {
+  officialBaseUrl,
+  type GatewayPool,
+  type PoolUpstream,
+  type UpstreamSource,
+  type KeyAccount,
+} from './pool-types';
 import { poolAdminPath as base, fieldText as text, optionalNumber, EditDialog } from './pool-form';
 import { PriceSettings } from './pool-billing';
-import { cost, count, statusLabel, usd } from './pool-format';
+import { accountStatus, usd } from './pool-format';
 
 function UpstreamDialog({
   current,
@@ -15,6 +25,18 @@ function UpstreamDialog({
   close: () => void;
   saved: () => void;
 }) {
+  const [source, setSource] = useState<UpstreamSource>(current?.source ?? 'official');
+  const [baseUrl, setBaseUrl] = useState(current?.baseUrl ?? '');
+  const custom = source === 'custom';
+  const targetChanged =
+    !!current && custom && baseUrl.trim().replace(/\/+$/, '') !== current.baseUrl;
+  const [hasBudget, setHasBudget] = useState(current?.monthlyBudgetUsd != null);
+  const [resetDay, setResetDay] = useState(current ? String(current.resetDay ?? '') : '1');
+  const [mode, setMode] = useState(
+    current?.budgetMode === 'warn' && current.monthlyBudgetUsd === null
+      ? 'metered'
+      : (current?.budgetMode ?? 'metered'),
+  );
   const [models, setModels] = useState(current?.models.join('\n') ?? '');
   const [probe, setProbe] = useState<string[]>();
   const [testing, setTesting] = useState(false);
@@ -37,8 +59,12 @@ function UpstreamDialog({
   }
   async function save(form: FormData) {
     const apiKey = text(form, 'apiKey');
+    if (custom && new URL(baseUrl.trim()).href.replace(/\/+$/, '') === officialBaseUrl)
+      throw new Error('此地址属于 OpenAI 官方，请选择官方上游。');
+    if (targetChanged && !apiKey) throw new Error('更换地址时请输入对应的新 API Key。');
     const body = {
       name: text(form, 'name'),
+      baseUrl: custom ? baseUrl.trim() : officialBaseUrl,
       ...(apiKey && { apiKey }),
       organization: text(form, 'organization'),
       project: text(form, 'project'),
@@ -47,7 +73,8 @@ function UpstreamDialog({
       models: [...new Set(models.split(/[，,\s]+/).filter(Boolean))],
       weight: Number(text(form, 'weight')),
       monthlyBudgetUsd: optionalNumber(form, 'budget'),
-      budgetMode: text(form, 'mode'),
+      budgetMode: mode,
+      resetDay: resetDay ? Number(resetDay) : null,
       enabled: text(form, 'enabled') === 'yes',
     };
     return current
@@ -61,45 +88,178 @@ function UpstreamDialog({
       saved={saved}
       save={save}
     >
+      {current ? (
+        <div className="gateway-source-name">
+          <SourceTag source={source} />
+          <span className="small muted">
+            {custom ? '兼容 OpenAI API 的服务' : 'OpenAI · ' + officialBaseUrl}
+          </span>
+        </div>
+      ) : (
+        <SegmentedControl
+          label="上游来源"
+          options={
+            [
+              { value: 'official', label: 'OpenAI 官方' },
+              { value: 'custom', label: '自定义' },
+            ] as const
+          }
+          value={source}
+          onChange={setSource}
+        />
+      )}
       <label>
         上游名称
-        <input name="name" maxLength={80} required defaultValue={current?.name} />
-      </label>
-      <label>
-        {current ? '替换 OpenAI 密钥（留空沿用）' : 'OpenAI 密钥'}
         <input
+          name="name"
+          maxLength={80}
+          required
+          defaultValue={current?.name}
+          placeholder={custom ? '例如：团队服务' : '例如：日常开发'}
+        />
+      </label>
+      {custom && (
+        <>
+          <label>
+            Base URL
+            <input
+              type="url"
+              name="baseUrl"
+              value={baseUrl}
+              onChange={(e) => {
+                setBaseUrl(e.target.value);
+                setProbe(undefined);
+                setTestError('');
+              }}
+              placeholder="https://api.example.com/v1"
+              autoCapitalize="none"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={2048}
+              required
+            />
+          </label>
+          <p className="small muted">
+            {targetChanged
+              ? '修改地址会影响已授权的设备。请使用新地址对应的密钥，原地址的加密历史无法迁移。'
+              : '填写公网 HTTPS 接口前缀，保留版本路径，省略 /responses。Codex 需要上游支持 Responses，且接受 Bearer 鉴权。'}
+          </p>
+        </>
+      )}
+      <label>
+        {custom
+          ? current && !targetChanged
+            ? '替换 API Key（留空沿用）'
+            : 'API Key'
+          : current
+            ? '替换 OpenAI 密钥（留空沿用）'
+            : 'OpenAI 密钥'}
+        <input
+          key={source}
           name="apiKey"
           type="password"
           autoComplete="new-password"
           spellCheck={false}
           maxLength={4096}
-          required={!current}
+          required={!current || targetChanged}
         />
       </label>
       {current && (
         <p className="small muted">
-          替换密钥会沿用该条目的历史费用和月预算，独立余额需要重新设置。需要分开计费时，请添加新上游。
+          替换密钥会保留历史支出与月预算。{!current.organization && '独立起算余额需重新设置。'}
         </p>
       )}
+      {custom && (
+        <p className="small muted">
+          只授权可信服务。请求内容会发送到此地址。同名模型共用 Drift 的估算费率。
+        </p>
+      )}
+      <section className="gateway-cycle-editor">
+        <h3>
+          <CalendarDays size={16} aria-hidden="true" />
+          每月额度
+        </h3>
+        <div className="gateway-pool-pair">
+          <label>
+            月预算（USD）
+            <input
+              name="budget"
+              onChange={(e) => setHasBudget(e.currentTarget.value !== '')}
+              type="number"
+              step="0.000001"
+              min="0"
+              max="1000000000"
+              defaultValue={current?.monthlyBudgetUsd ?? ''}
+              placeholder="留空不限额"
+            />
+          </label>
+          <label>
+            每月重置日
+            <select value={resetDay} onChange={(event) => setResetDay(event.target.value)}>
+              <option value="">按自然月（UTC）</option>
+              {Array.from({ length: 31 }, (_, i) => (
+                <option key={i} value={i + 1}>
+                  每月 {i + 1} 日
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <p className="small muted">
+          {resetDay
+            ? '北京时间 00:00 更新本地额度，短月取当月最后一天。上游报耗尽后，下一周期重新尝试。'
+            : '按 UTC 每月 1 日更新本地预算。上游报耗尽后需手动恢复路由。'}
+        </p>
+        {hasBudget && (
+          <>
+            <label>
+              预算用尽时
+              <select
+                name="mode"
+                value={mode}
+                onChange={(e) => setMode(e.target.value as PoolUpstream['budgetMode'])}
+              >
+                <option value="metered">按预估切换</option>
+                <option value="enforce">严格限额</option>
+                <option value="warn">仅提醒</option>
+              </select>
+            </label>
+            <p className="small muted">
+              {mode === 'metered'
+                ? '剩余预算不足以覆盖下一笔预估时，跳过此 Key。实际支出可能超出预估。'
+                : mode === 'enforce'
+                  ? '按保守上限预留。无法确定费用上限的请求也会跳过此 Key，包括部分 Codex 工具和加密历史。'
+                  : '超过本地预算仍可继续使用，直到上游报告额度耗尽。'}
+              {mode !== 'warn' &&
+                ' 缺少模型费率也会跳过此 Key。可在「本地账本 → 模型计价费率」补充。'}
+            </p>
+          </>
+        )}
+      </section>
+      <h3 className="gateway-config-heading">权限与分配</h3>
       <div className="gateway-pool-pair">
-        <label>
-          OpenAI 组织 ID
-          <input
-            name="organization"
-            maxLength={120}
-            defaultValue={current?.organization}
-            placeholder="org-…（可选）"
-          />
-        </label>
-        <label>
-          OpenAI 项目 ID
-          <input
-            name="project"
-            maxLength={120}
-            defaultValue={current?.project}
-            placeholder="proj_…（可选）"
-          />
-        </label>
+        {!custom && (
+          <>
+            <label>
+              OpenAI 组织 ID
+              <input
+                name="organization"
+                maxLength={120}
+                defaultValue={current?.organization}
+                placeholder="org-…（可选）"
+              />
+            </label>
+            <label>
+              OpenAI 项目 ID
+              <input
+                name="project"
+                maxLength={120}
+                defaultValue={current?.project}
+                placeholder="proj_…（可选）"
+              />
+            </label>
+          </>
+        )}
         <label>
           处理区域
           <input name="region" maxLength={120} defaultValue={current?.region} />
@@ -114,9 +274,7 @@ function UpstreamDialog({
           />
         </label>
       </div>
-      <p className="small muted">
-        同组密钥可共同接收该组设备的请求。需要隔离组织或项目时，请使用不同的路由组。
-      </p>
+      <p className="small muted">主备顺序只使用设备选中的同组密钥。新增后请到「设备路由」配置。</p>
       <label>
         可用模型
         <textarea
@@ -127,9 +285,17 @@ function UpstreamDialog({
           placeholder="每行一个模型 ID，留空允许全部模型"
         />
       </label>
+      {custom && (
+        <p className="small muted">若上游不提供 /models，可手动填入模型 ID 供设备发现和调用。</p>
+      )}
       {current && (
         <div className="gateway-pool-probe">
-          <button type="button" className="button" onClick={() => void test()} disabled={testing}>
+          <button
+            type="button"
+            className="button"
+            onClick={() => void test()}
+            disabled={testing || targetChanged}
+          >
             {testing ? '测试中…' : '测试已保存密钥的连接'}
           </button>
           <ErrorNote text={testError} />
@@ -154,24 +320,6 @@ function UpstreamDialog({
         </div>
       )}
       <div className="gateway-pool-pair">
-        <label>
-          月预算（USD）
-          <input
-            name="budget"
-            type="number"
-            step="0.000001"
-            min="0"
-            defaultValue={current?.monthlyBudgetUsd ?? ''}
-            placeholder="不限额"
-          />
-        </label>
-        <label>
-          预算用尽时
-          <select name="mode" defaultValue={current?.budgetMode ?? 'warn'}>
-            <option value="warn">仅提醒</option>
-            <option value="enforce">停止分配</option>
-          </select>
-        </label>
         <label>
           分配权重
           <input
@@ -225,8 +373,11 @@ function KeyBalanceDialog({
       }
     >
       <p className="small muted">
-        适用于独立计费的 Key。填一次余额，之后自动扣减经此网关产生的费用和在途预留，跨月保留。多把
-        Key 共用额度时，请填写组织 ID 并记录组织余额。
+        填写你在服务商处查到的余额和时间。例如当时还有 $100，之后通过 Drift 花了 $12，估算余额就是
+        $88。转发中的请求会暂扣预留金额。
+      </p>
+      <p className="small muted">
+        Drift 不会查询服务商余额。需要按额度切换上游时，请在「编辑 → 每月额度」设置月预算。
       </p>
       {account.confirmedAt !== null && (
         <>
@@ -255,7 +406,7 @@ function KeyBalanceDialog({
             <input type="datetime-local" name="confirmedAt" />
           </label>
           <p className="small muted">
-            留空从保存时间开始计算。余额仅供估算，不改变路由或月预算限制。更换密钥或修改组织、项目后需要重新设置。
+            留空从保存时起算。该估算跨月保留，只供参考。充值或在其他地方使用密钥后，请在这里更新余额。
           </p>
         </>
       )}
@@ -338,72 +489,6 @@ function BalanceDialog({
   );
 }
 
-export function DeviceRouteDialog({
-  device,
-  upstreams,
-  close,
-  saved,
-}: {
-  device: PoolDevice;
-  upstreams: PoolUpstream[];
-  close: () => void;
-  saved: () => void;
-}) {
-  const [group, setGroup] = useState(device.routeGroup);
-  const [fixed, setFixed] = useState(device.fixedUpstreamId ?? '');
-  const candidates = upstreams.filter(
-    (row) => row.routeGroup === group && (!row.legacyOnly || row.id === device.fixedUpstreamId),
-  );
-  const groups = [
-    ...new Set([
-      device.routeGroup,
-      ...upstreams.filter((row) => !row.legacyOnly).map((row) => row.routeGroup),
-    ]),
-  ];
-  return (
-    <EditDialog
-      title={`设备路由 · ${device.name}`}
-      close={close}
-      saved={saved}
-      save={() =>
-        patch(`${base}/keys/${encodeURIComponent(device.id)}/route`, {
-          routeGroup: group,
-          fixedUpstreamId: fixed || null,
-        })
-      }
-    >
-      <label>
-        可用路由组
-        <select
-          value={group}
-          onChange={(e) => {
-            setGroup(e.target.value);
-            setFixed('');
-          }}
-        >
-          {groups.map((value) => (
-            <option key={value}>{value}</option>
-          ))}
-        </select>
-      </label>
-      <label>
-        上游分配
-        <select value={fixed} onChange={(e) => setFixed(e.target.value)}>
-          <option value="">自动路由</option>
-          {candidates.map((row) => (
-            <option value={row.id} key={row.id}>
-              {row.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      <p className="small muted">
-        自动路由优先复用会话上游，额度耗尽时可切换到组内兼容密钥。固定上游时，此设备仅使用选中的密钥。
-      </p>
-    </EditDialog>
-  );
-}
-
 export function PoolSettings({
   pool,
   reload,
@@ -416,12 +501,13 @@ export function PoolSettings({
   children: ReactNode;
 }) {
   const [editing, setEditing] = useState<PoolUpstream | 'new'>();
-  const [balance, setBalance] = useState<string>();
   const [standalone, setStandalone] = useState<KeyAccount>();
   const accounts = new Map(pool.accounts?.map((a) => [a.id, a]));
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
   const [recovering, setRecovering] = useState<string>();
+  const available = pool.accounts.filter((row) => accountStatus(row) === 'ready').length;
+  const exhausted = pool.accounts.filter((row) => accountStatus(row) === 'exhausted').length;
   async function recover(row: PoolUpstream) {
     setRecovering(row.id);
     setError('');
@@ -438,96 +524,48 @@ export function PoolSettings({
   }
   return (
     <>
-      <section className="panel openai-gateway-panel">
+      <section className="gateway-keys-section" aria-label="上游密钥池">
         <div className="gateway-pool-heading">
-          <h2>上游密钥池</h2>
-          <button className="button" onClick={() => setEditing('new')}>
-            添加上游密钥
-          </button>
+          <div>
+            <h2>上游密钥池</h2>
+            {pool.upstreams.length > 0 && (
+              <p className="small muted">
+                {available} / {pool.upstreams.length} 可用
+                {exhausted > 0 && ` · ${exhausted} 把上游额度耗尽`}
+              </p>
+            )}
+          </div>
+          <div className="gateway-pool-actions">
+            <button
+              className="button"
+              onClick={reload}
+              aria-label="刷新上游状态"
+              title="刷新上游状态"
+            >
+              <RefreshCw size={16} aria-hidden="true" />
+            </button>
+            <button className="button primary" onClick={() => setEditing('new')}>
+              <Plus size={16} aria-hidden="true" />
+              添加上游密钥
+            </button>
+          </div>
         </div>
         {pool.upstreams.length ? (
-          <ul className="gateway-pool-list">
-            {pool.upstreams.map((row) => {
-              const account = accounts.get(row.id);
-              return (
-                <li key={row.id}>
-                  <div>
-                    <strong>{row.name}</strong>{' '}
-                    <span className="small muted">
-                      {statusLabel(row.enabled ? row.state : 'disabled')}
-                    </span>
-                    <p className="small muted">
-                      <code>{row.maskedKey}</code> · #{row.id.slice(0, 8)} ·{' '}
-                      {row.legacyOnly ? '旧设备专用' : `路由组 ${row.routeGroup}`} · 权重{' '}
-                      {row.weight}
-                    </p>
-                    <p className="small muted">
-                      {[row.organization, row.project, row.region].filter(Boolean).join(' / ') ||
-                        '归属未填写'}{' '}
-                      ·{' '}
-                      {row.monthlyBudgetUsd === null
-                        ? '无月预算'
-                        : `月预算 ${usd(row.monthlyBudgetUsd)}（${row.budgetMode === 'enforce' ? '停止分配' : '仅提醒'}）`}
-                    </p>
-                    {account && (
-                      <>
-                        <p className="small">
-                          本月已计 {cost(account.monthCalls, account.monthCostUsd)}
-                          {account.remainingBudgetUsd !== null &&
-                            ` · 剩余预算 ${usd(account.remainingBudgetUsd)}`}
-                          {account.estimatedRemainingUsd !== null &&
-                            ` · 估算余额 ${usd(account.estimatedRemainingUsd)}`}
-                        </p>
-                        <p className="small muted">
-                          累计 {count(account.lifetimeCalls)} 次 ·{' '}
-                          {cost(account.lifetimeCalls, account.lifetimeCostUsd)}
-                          {account.lifetimeIncompleteCalls > 0 &&
-                            ` · ${count(account.lifetimeIncompleteCalls)} 次费用不完整`}
-                          {account.lastUsedAt &&
-                            ` · 最近出站 ${new Date(account.lastUsedAt).toLocaleString()}`}
-                        </p>
-                      </>
-                    )}
-                    {row.cooldownUntil !== null && row.state === 'cooldown' && (
-                      <p className="small muted">
-                        冷却至 {new Date(row.cooldownUntil).toLocaleString()}
-                      </p>
-                    )}
-                  </div>
-                  <div className="gateway-pool-actions">
-                    <button
-                      className="button"
-                      aria-label={`编辑 ${row.name}`}
-                      onClick={() => setEditing(row)}
-                    >
-                      编辑
-                    </button>
-                    {account && !row.organization && (
-                      <button
-                        className="button"
-                        aria-label={`设置 ${row.name} 的起算余额`}
-                        onClick={() => setStandalone(account)}
-                      >
-                        {account.balanceUsd === null ? '设置起算余额' : '更新起算余额'}
-                      </button>
-                    )}
-                    {row.state !== 'ready' && (
-                      <button
-                        className="button"
-                        disabled={!!recovering}
-                        aria-label={`恢复 ${row.name}`}
-                        onClick={() => void recover(row)}
-                      >
-                        恢复路由
-                      </button>
-                    )}
-                  </div>
-                </li>
-              );
-            })}
+          <ul className="gateway-upstream-grid">
+            {pool.upstreams.map((row) => (
+              <UpstreamCard
+                key={row.id}
+                row={row}
+                account={accounts.get(row.id)}
+                edit={() => setEditing(row)}
+                balance={setStandalone}
+                recover={() => void recover(row)}
+                recovering={recovering}
+              />
+            ))}
           </ul>
         ) : (
-          children
+          <div className="panel openai-gateway-panel">{children}</div>
         )}
         <ErrorNote text={error} />
         {feedback && (
@@ -536,6 +574,33 @@ export function PoolSettings({
           </p>
         )}
       </section>
+      {editing && (
+        <UpstreamDialog
+          current={editing === 'new' ? undefined : editing}
+          saved={() => {
+            reload();
+            updated();
+            setFeedback('上游配置已保存。');
+            setError('');
+          }}
+          close={() => setEditing(undefined)}
+        />
+      )}
+      {standalone && (
+        <KeyBalanceDialog
+          account={standalone}
+          saved={reload}
+          close={() => setStandalone(undefined)}
+        />
+      )}
+    </>
+  );
+}
+
+export function LedgerSettings({ pool, reload }: { pool: GatewayPool; reload: () => void }) {
+  const [balance, setBalance] = useState<string>();
+  return (
+    <>
       <section className="panel openai-gateway-panel">
         <div className="gateway-pool-heading">
           <h2>本地账本</h2>
@@ -544,7 +609,7 @@ export function PoolSettings({
           </button>
         </div>
         <p className="small muted">
-          同一组织的密钥共享一份余额。估算仅覆盖经此网关转发且能计价的用量。
+          组织余额按已确认的金额持续扣减，不随本地月预算重置。估算仅覆盖本网关能计价的用量。
         </p>
         {pool.balances.length > 0 && (
           <ul className="gateway-pool-list">
@@ -585,25 +650,6 @@ export function PoolSettings({
 
         <PriceSettings />
       </section>
-      {editing && (
-        <UpstreamDialog
-          current={editing === 'new' ? undefined : editing}
-          saved={() => {
-            reload();
-            updated();
-            setFeedback('上游配置已保存。');
-            setError('');
-          }}
-          close={() => setEditing(undefined)}
-        />
-      )}
-      {standalone && (
-        <KeyBalanceDialog
-          account={standalone}
-          saved={reload}
-          close={() => setStandalone(undefined)}
-        />
-      )}
       {balance !== undefined && (
         <BalanceDialog
           organization={balance}

@@ -16,6 +16,11 @@ import { SegmentedControl } from '../../client/segmented-control';
 import { GatewayDashboardPanel } from '../openai-gateway/dashboard';
 import './usage.css';
 const number = (n: number | null) => (n === null ? '未上报' : n.toLocaleString());
+// Keep the historical usage prefix in SQLite for aggregation and upgrades.
+function displayModel(model: string) {
+  return model.replace(/^\[OpenAI Gateway\] /, '[Codex 转发] ');
+}
+
 export function UsagePage() {
   const { user } = useWorkspace();
   return <UsageViews key={user.id} />;
@@ -30,10 +35,10 @@ function UsageViews() {
     <div className="page">
       <PageHeader
         eyebrow="USAGE & INSIGHTS"
-        title={gatewayView ? 'OpenAI 转发看板' : '每一次思考，都有迹可循'}
+        title={gatewayView ? 'Codex 转发看板' : '每一次思考，都有迹可循'}
         description={
           gatewayView
-            ? '查看通过你签发的开发机密钥发往 OpenAI 的调用。'
+            ? '查看设备在官方和自定义上游的调用、费用与缓存命中率。'
             : user.role === 'admin'
               ? '查看工作区全部用户的模型调用与 Token 消耗。'
               : '查看你自己的模型调用与 Token 消耗。'
@@ -47,7 +52,7 @@ function UsageViews() {
             value={gatewayView ? 'openai-gateway' : 'all'}
             options={[
               { value: 'all', label: '全部用量' },
-              { value: 'openai-gateway', label: 'OpenAI 转发看板' },
+              { value: 'openai-gateway', label: 'Codex 转发看板' },
             ]}
             onChange={(value) => navigate('usage', value === 'all' ? undefined : value)}
           />
@@ -78,10 +83,13 @@ function UsageOverview() {
   const users = useLoad(() =>
     user.role === 'admin' ? api<User[]>('/admin/users') : Promise.resolve([]),
   );
-  const { data, error } = useLoad(
-    () => api<UsageData>(`/usage?days=${days}${userId ? `&userId=${userId}` : ''}`),
-    [days, userId],
-  );
+  const { data, error } = useLoad(async () => {
+    const data = await api<UsageData>(`/usage?days=${days}${userId ? `&userId=${userId}` : ''}`);
+    return {
+      ...data,
+      activity: data.activity.map((row) => ({ ...row, model: displayModel(row.model) })),
+    };
+  }, [days, userId]);
   return (
     <>
       <div className="toolbar">
@@ -184,7 +192,7 @@ function UsageOverview() {
                       <span className="usage-cell-label" aria-hidden="true">
                         模型
                       </span>
-                      {row.modelName}
+                      {displayModel(row.modelName)}
                     </td>
                     <td role="cell" data-label="输入">
                       <span className="usage-cell-label" aria-hidden="true">

@@ -1,0 +1,93 @@
+.gateway-key-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: #a51d2d;
+  font-size: var(--font-caption);
+  font-weight: 500;
+}
+.gateway-key-status[data-state='ready'] {
+  color: #177647;
+}
+[data-theme='dark'] .gateway-key-status {
+  color: #ffa0a8;
+}
+[data-theme='dark'] .gateway-key-status[data-state='ready'] {
+  color: #69dc9c;
+}
+.gateway-key-status[data-state='disabled'] {
+  color: var(--muted);
+}
+.gateway-key-status::before {
+  content: '';
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: 50%;
+  flex: none;
+  background: currentColor;
+}
+.gateway-cycle-meter {
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--font-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.gateway-cycle-prices {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  flex-wrap: wrap;
+}
+.gateway-cycle-meter :is(b, strong) {
+  color: var(--ink);
+  font-weight: 600;
+}
+.gateway-cycle-meter strong {
+  font-size: var(--font-heading-small);
+}
+.gateway-cycle-track {
+  background: var(--soft);
+  border-radius: var(--radius-control);
+  height: var(--space-2);
+  overflow: hidden;
+}
+.gateway-cycle-track > span {
+  display: block;
+  height: 100%;
+  background: var(--primary);
+  border-radius: inherit;
+}
+.gateway-cycle-track[data-limit='true'] {
+  background: color-mix(in srgb, #a51d2d 16%, var(--soft));
+}
+[data-theme='dark'] .gateway-cycle-track[data-limit='true'] {
+  background: color-mix(in srgb, #ffa0a8 20%, var(--soft));
+}
+
+.gateway-source-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.gateway-source-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--surface-alt);
+  color: var(--muted);
+  white-space: nowrap;
+  font-size: var(--font-caption);
+  font-weight: 500;
+  line-height: 1.5;
+}
+.gateway-source-tag[data-source='official'] {
+  background: var(--ink);
+  color: var(--surface);
+}

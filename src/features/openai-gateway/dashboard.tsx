@@ -156,7 +156,7 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
             <dd>{count(billing.unreviewedCalls)} 笔</dd>
           </div>
           <div>
-            <dt>本月在途预留</dt>
+            <dt>本期在途预留</dt>
             <dd>{usd(billing.reservedUsd)}</dd>
           </div>
           <div>
@@ -165,8 +165,8 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
           </div>
         </dl>
         <p className="small muted">
-          根据上游返回的用量自动计价（USD）。缺报金额和在途预留不算作支出。可用月预算按 UTC
-          自然月计算，与 OpenAI 账户余额分开。
+          根据上游返回的用量自动计价（USD）。缺报金额和在途预留不算作支出。本期费用按每把 Key
+          的重置日统计，与服务商实际余额分开。
         </p>
         {pool.unattributedCalls > 0 && (
           <p className="small muted">
@@ -175,7 +175,7 @@ function DashboardReport({ data, error, reload }: ReturnType<typeof useLoad<Gate
         )}
         {pool.billing.uncertainUsd > 0 && (
           <p className="small muted">
-            本月缺报部分的参考值取自原始预留，可能高于或低于实际消费。强制预算和组织额度会为此保留余量。
+            本期缺报部分的参考值取自原始预留，可能高于或低于实际消费。强制预算和组织额度会为此保留余量。
           </p>
         )}
       </section>

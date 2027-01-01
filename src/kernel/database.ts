@@ -682,6 +682,46 @@ export class Database extends Service {
           UNIQUE(user_id,model,tier,threshold_tokens,effective_at)
         );
       `);
+      const upstreamColumns = new Set(
+        this.all<{ name: string }>('PRAGMA table_info(openai_gateway_upstreams)').map(
+          (column) => column.name,
+        ),
+      );
+      if (!upstreamColumns.has('base_url'))
+        this.connection.exec(
+          "ALTER TABLE openai_gateway_upstreams ADD COLUMN base_url TEXT NOT NULL DEFAULT 'https://api.openai.com/v1'",
+        );
+      if (!upstreamColumns.has('reset_day'))
+        this.connection.exec(
+          'ALTER TABLE openai_gateway_upstreams ADD COLUMN reset_day INTEGER CHECK(reset_day BETWEEN 1 AND 31)',
+        );
+      if (!upstreamColumns.has('metered'))
+        this.connection.exec(
+          'ALTER TABLE openai_gateway_upstreams ADD COLUMN metered INTEGER NOT NULL DEFAULT 0 CHECK(metered IN (0,1))',
+        );
+      if (!upstreamColumns.has('exhausted_at')) {
+        this.connection.exec(
+          'ALTER TABLE openai_gateway_upstreams ADD COLUMN exhausted_at INTEGER',
+        );
+        // The old ledger cannot date an inherited organization-wide refusal reliably.
+        this.run(
+          "UPDATE openai_gateway_upstreams SET exhausted_at=? WHERE state='exhausted'",
+          Date.now(),
+        );
+      }
+      const deviceColumns = new Set(
+        this.all<{ name: string }>('PRAGMA table_info(openai_gateway_keys)').map(
+          (column) => column.name,
+        ),
+      );
+      if (!deviceColumns.has('allow_custom_upstreams'))
+        this.connection.exec(
+          'ALTER TABLE openai_gateway_keys ADD COLUMN allow_custom_upstreams INTEGER NOT NULL DEFAULT 0 CHECK(allow_custom_upstreams IN (0,1))',
+        );
+      if (!deviceColumns.has('upstream_order'))
+        this.connection.exec(
+          "ALTER TABLE openai_gateway_keys ADD COLUMN upstream_order TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(upstream_order) AND json_type(upstream_order)='array')",
+        );
       const bindingColumns = this.all<{ name: string }>(
         'PRAGMA table_info(openai_gateway_bindings)',
       ).map((column) => column.name);
@@ -716,12 +756,7 @@ export class Database extends Service {
           );
         }
       }
-      if (
-        this.all<{ name: string }>('PRAGMA table_info(openai_gateway_keys)').some(
-          (c) => c.name === 'route_group',
-        )
-      )
-        return;
+      if (deviceColumns.has('route_group')) return;
       this.connection.exec(`
         ALTER TABLE openai_gateway_keys ADD COLUMN route_group TEXT NOT NULL DEFAULT 'default';
         ALTER TABLE openai_gateway_keys ADD COLUMN fixed_upstream_id TEXT REFERENCES openai_gateway_upstreams(id);

@@ -4,7 +4,8 @@ import type {
   PoolKeyReport,
   RecentAttempt,
 } from './dashboard-types';
-import { cost, count, statusLabel, usd } from './pool-format';
+import { CycleMeter, KeyStatus, SourceTag } from './cycle-meter';
+import { accountStatus, cost, count, statusLabel, usd } from './pool-format';
 
 const reasons: Record<string, string> = {
   disabled: '上游已停用',
@@ -76,22 +77,14 @@ function KeyCard({
   return (
     <article className="panel gateway-account-card" aria-label={row.name + ' 的费用'}>
       <header>
-        <h3>
-          {row.name} <small>#{row.id.slice(0, 8)}</small>
-        </h3>
-        <span className={row.status === 'ready' ? 'muted' : 'gateway-account-alert'}>
-          {statusLabel(row.status)}
-        </span>
+        <div className="gateway-source-name">
+          <h3>{row.name}</h3>
+          <SourceTag source={row.source} />
+        </div>
+        <KeyStatus account={row} />
       </header>
+      <CycleMeter account={row} />
       <dl>
-        <div>
-          <dt>本月已计</dt>
-          <dd>{cost(row.monthCalls, row.monthCostUsd)}</dd>
-        </div>
-        <div>
-          <dt>剩余月预算</dt>
-          <dd>{row.remainingBudgetUsd === null ? '未设置' : usd(row.remainingBudgetUsd)}</dd>
-        </div>
         <div>
           <dt>区间费用 · {count(row.calls)} 次</dt>
           <dd>{cost(row.calls, row.costUsd)}</dd>
@@ -101,68 +94,71 @@ function KeyCard({
           <dd>{cost(row.lifetimeCalls, row.lifetimeCostUsd)}</dd>
         </div>
       </dl>
-      {row.estimatedRemainingUsd !== null && (
-        <p>
-          独立估算余额 <strong>{usd(row.estimatedRemainingUsd)}</strong>
-          {row.balanceIncompleteCalls > 0 &&
-            ` · 起算后有 ${count(row.balanceIncompleteCalls)} 次费用不完整`}
-        </p>
-      )}
-      {row.organization && (
-        <p className="muted">
-          组织 {row.organization} ·{' '}
-          {shared ? `共享估算余额 ${usd(shared.estimatedRemainingUsd)}` : '未设置共享余额'}
-        </p>
-      )}
       {gaps.length > 0 && (
         <p className="muted">
           区间费用不完整 ·{' '}
           {gaps.map((item) => `${reason(item.reason)} ${count(item.calls)} 次`).join(' / ')}
         </p>
       )}
-      {row.pendingCalls > 0 && (
-        <p>
-          正在转发 {count(row.pendingCalls)} 次 · 本月预留 {usd(row.reservedUsd)}
-        </p>
-      )}
-      {row.lifetimeIncompleteCalls > 0 && (
-        <p className="muted">
-          累计 {count(row.lifetimeIncompleteCalls)} 次费用不完整，本月{' '}
-          {count(row.monthIncompleteCalls)} 次
-          {row.uncertainUsd > 0 && ` · 缺报部分参考 ${usd(row.uncertainUsd)}`}
-          {row.budgetMode === 'enforce' &&
-            row.budgetUsd !== null &&
-            row.uncertainUsd > 0 &&
-            '（已从强制预算保留）'}
-        </p>
-      )}
-      {row.lastUsedAt !== null ? (
-        <details>
-          <summary>
-            最近出站 {when(row.lastUsedAt)} · 查看最近 {attempts.length} 次
-          </summary>
-          <ol>
-            {attempts.map((a) => (
-              <li key={a.requestId + '-' + a.attemptNo}>
-                <div>
-                  <strong>{a.model}</strong> · {states[a.costState]}{' '}
-                  {a.costUsd !== null && usd(a.costUsd)}
-                </div>
-                <div>
-                  {devices.get(a.deviceId) ?? '已撤销设备'} ·{' '}
-                  {a.totalTokens === null ? '未报总量' : `${count(a.totalTokens)} Token`}
-                  {a.errorCode && ` · ${reason(a.errorCode)}`}
-                </div>
-                <div className="muted">
-                  {when(a.startedAt)} · 请求 #{a.requestId.slice(0, 8)} · 第 {a.attemptNo} 次
-                </div>
-              </li>
-            ))}
-          </ol>
-        </details>
-      ) : (
-        <p className="muted">尚无出站记录</p>
-      )}
+      <details>
+        <summary>
+          <span>费用详情</span> ·{' '}
+          {row.lastUsedAt !== null ? <>查看最近 {attempts.length} 次</> : <span>尚无出站记录</span>}
+        </summary>
+        <div className="gateway-account-detail">
+          <p className="muted">
+            上游 #{row.id.slice(0, 8)}
+            {row.lastUsedAt !== null && ' · 最近出站 ' + when(row.lastUsedAt)}
+          </p>
+          {row.estimatedRemainingUsd !== null && (
+            <p>
+              独立估算余额 <strong>{usd(row.estimatedRemainingUsd)}</strong>
+              {row.balanceIncompleteCalls > 0 &&
+                ` · 起算后有 ${count(row.balanceIncompleteCalls)} 次费用不完整`}
+            </p>
+          )}
+          {row.organization && (
+            <p className="muted">
+              组织 {row.organization} ·{' '}
+              {shared ? `共享估算余额 ${usd(shared.estimatedRemainingUsd)}` : '未设置共享余额'}
+            </p>
+          )}
+          {row.pendingCalls > 0 && (
+            <p>
+              正在转发 {count(row.pendingCalls)} 次 · 本期预留 {usd(row.reservedUsd)}
+            </p>
+          )}
+          {row.lifetimeIncompleteCalls > 0 && (
+            <p className="muted">
+              累计 {count(row.lifetimeIncompleteCalls)} 次费用不完整，本期{' '}
+              {count(row.monthIncompleteCalls)} 次
+              {row.uncertainUsd > 0 && ` · 缺报部分参考 ${usd(row.uncertainUsd)}`}
+              {row.budgetMode === 'enforce' &&
+                row.budgetUsd !== null &&
+                row.uncertainUsd > 0 &&
+                '（已从强制预算保留）'}
+            </p>
+          )}
+        </div>
+        <ol>
+          {attempts.map((a) => (
+            <li key={a.requestId + '-' + a.attemptNo}>
+              <div>
+                <strong>{a.model}</strong> · {states[a.costState]}{' '}
+                {a.costUsd !== null && usd(a.costUsd)}
+              </div>
+              <div>
+                {devices.get(a.deviceId) ?? '已撤销设备'} ·{' '}
+                {a.totalTokens === null ? '未报总量' : `${count(a.totalTokens)} Token`}
+                {a.errorCode && ` · ${reason(a.errorCode)}`}
+              </div>
+              <div className="muted">
+                {when(a.startedAt)} · 请求 #{a.requestId.slice(0, 8)} · 第 {a.attemptNo} 次
+              </div>
+            </li>
+          ))}
+        </ol>
+      </details>
     </article>
   );
 }
@@ -186,7 +182,12 @@ function DeviceRow({
           {d.name} <small>#{d.id.slice(0, 8)}</small>
         </strong>
         <span>
-          {fixed ? `固定到 ${fixed.name}` : `自动路由 · ${d.routeGroup}`}
+          {fixed
+            ? `固定到 ${fixed.name}`
+            : d.upstreamOrder.length
+              ? '主备顺序 · ' +
+                d.upstreamOrder.map((id) => upstreams.get(id)?.name ?? '未找到上游').join(' → ')
+              : `自动均衡 · ${d.routeGroup} · ${d.allowCustomUpstreams ? '含自定义' : '仅官方'}`}
           {fixed && fixed.status !== 'ready' && (
             <span className="gateway-account-alert"> · {statusLabel(fixed.status)}</span>
           )}
@@ -229,22 +230,7 @@ function DeviceRow({
 export function AccountOverview({ pool }: { pool: GatewayPoolReport }) {
   if (!pool.keys.length && !pool.deviceActivity.length) return null;
   const upstreams = new Map(
-    pool.keys.map((row) => {
-      const shared = pool.balances.find((b) => b.organization === row.organization);
-      const status =
-        row.status !== 'ready'
-          ? row.status
-          : shared?.stale && shared.pauseWhenStale
-            ? 'stale'
-            : shared && shared.estimatedRemainingUsd <= 0
-              ? 'balance'
-              : row.budgetMode === 'enforce' &&
-                  row.remainingBudgetUsd !== null &&
-                  row.remainingBudgetUsd <= 0
-                ? 'budget'
-                : 'ready';
-      return [row.id, { ...row, status }] as const;
-    }),
+    pool.keys.map((row) => [row.id, { ...row, status: accountStatus(row) }]),
   );
   const devices = new Map(pool.deviceActivity.map((row) => [row.id, row.name]));
   return (

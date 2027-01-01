@@ -90,6 +90,8 @@ export interface DeviceActivity {
   name: string;
   routeGroup: string;
   fixedUpstreamId: string | null;
+  upstreamOrder: string[];
+  allowCustomUpstreams: boolean;
   lastUpstreamId: string | null;
   lastDispatchAt: number | null;
   checkedAt: number | null;
